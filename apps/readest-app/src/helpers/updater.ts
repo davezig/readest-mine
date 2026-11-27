@@ -185,21 +185,10 @@ export const checkForAppUpdates = async (
         showUpdateWindow(update.version, scrollBarStyle);
       }
       return !!update;
-    } else if (OS_TYPE === 'android') {
-      try {
-        const response = await fetch(READEST_UPDATER_FILE, { connectTimeout: 5000 });
-        const data = await response.json();
-        const isNewer = semver.gt(data.version, getAppVersion());
-        if (isNewer && getAndroidPlatformKey(osArch()) in data.platforms) {
-          setUpdaterWindowVisible(true, data.version!, getAppVersion());
-        }
-        return isNewer;
-      } catch (err) {
-        console.warn('Failed to fetch Android update info', err);
-        throw new Error('Failed to fetch Android update info');
-      }
     }
 
+    // Android: no in-app check. The fork ships through Obtainium, and upstream's
+    // manifest would offer APKs signed with a different key.
     return false;
   } catch (err) {
     // Update checks are best-effort: they fail routinely when offline or when
