@@ -47,11 +47,17 @@ android {
                         ?.substringAfter("=")?.trim()?.trim('"', '\'')?.takeIf { it.isNotEmpty() }
                 }
             ?: ""
-        applicationId = "com.bilingify.readest"
+        // Fork: a distinct app id so this build installs next to the official app.
+        // Namespace (code package) stays com.bilingify.readest, so the manifest's
+        // `.MainActivity` still resolves.
+        applicationId = "com.davezig.readest"
         minSdk = 26
         targetSdk = 36
-        versionCode = tauriProperties.getProperty("tauri.android.versionCode", "1").toInt()
-        versionName = tauriProperties.getProperty("tauri.android.versionName", "1.0")
+        // Fork CI sets these from the run number and the fork version string.
+        versionCode = System.getenv("FORK_VERSION_CODE")?.toIntOrNull()
+            ?: tauriProperties.getProperty("tauri.android.versionCode", "1").toInt()
+        versionName = System.getenv("FORK_VERSION_NAME")
+            ?: tauriProperties.getProperty("tauri.android.versionName", "1.0")
         val storeFlavor = project.findProperty("storeFlavor")?.toString() ?: "foss"
         missingDimensionStrategy("store", storeFlavor)
         // Handwriting (issue #3673): -PpenFlavor=booxPen links the BOOX Pen SDK
