@@ -197,14 +197,15 @@ describe('FileSyncEngine.pullBookConfig with pairing', () => {
   const pull = (
     files: Record<string, string>,
     local: BookConfig,
-    pairing: { contentFingerprint: string } | undefined = { contentFingerprint: FP },
+    // null = pairing off (undefined would fall back to the default).
+    pairing: { contentFingerprint: string } | null = { contentFingerprint: FP },
     overrides: Partial<FileSyncProvider> = {},
   ) => {
     const { provider } = memoryProvider(files, overrides);
     return new FileSyncEngine(provider, fakeStore()).pullBookConfig(
       makeBook(STRIPPED),
       local,
-      pairing,
+      pairing ?? undefined,
     );
   };
 
@@ -302,7 +303,7 @@ describe('FileSyncEngine.pullBookConfig with pairing', () => {
         [pairPath(FULL)]: pairJson(FULL, FP),
       },
       { updatedAt: 50, location: 'epubcfi(/6/2)', booknotes: [] } as BookConfig,
-      undefined,
+      null,
       { list },
     );
 
