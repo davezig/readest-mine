@@ -145,6 +145,12 @@ describe("ReadestSync in WebDAV mode", function()
             md5 = function(s) return "md5:" .. s end,
             base64_to_bin = function(s) return s end,
         }
+        -- Other specs replace the network manager's preload too.
+        package.loaded["ui/network/manager"] = setmetatable({
+            isOnline = function() return true end,
+            isConnected = function() return true end,
+        }, { __index = stubs.NetworkMgr })
+        package.loaded["main"] = nil
         ReadestSync = require("main")
     end)
 
@@ -180,7 +186,6 @@ describe("ReadestSync in WebDAV mode", function()
         for _, method in ipairs({ "pushBookConfig", "pushBookNotes", "pushBookStats", "pushOpenBook" }) do
             plugin[method] = function(self) table.insert(self.calls, method) end
         end
-        stubs.NetworkMgr._online = true
         plugin:onCloseDocument()
         assert.same({ "pushBookConfig" }, plugin.calls)
     end)
