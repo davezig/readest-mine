@@ -1,4 +1,6 @@
 require("spec_helper")
+-- Before any module that requires ffi/sha2, so it gets the full stub.
+require("spec.koreader_stubs")
 local Fingerprint = require("readest_epubfingerprint")
 
 -- Fork: the content fingerprint that pairs a ReadAloud EPUB3 with the same

@@ -1,4 +1,5 @@
 require("spec_helper")
+require("spec.koreader_stubs")
 local json = require("json")
 local WebDav = require("readest_webdav")
 
