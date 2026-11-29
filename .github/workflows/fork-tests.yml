@@ -1,5 +1,6 @@
-# Fork tests: format check, type check + lint, and the file-sync unit tests.
-# Runs on pushes to fork-release that touch the app, or by hand. Nothing here
+# Fork tests: format check, type check + lint, and the file-sync unit tests,
+# plus the KOReader plugin's syntax check and busted tests. Runs on pushes to
+# fork-release that touch the app or the plugin, or by hand. Nothing here
 # publishes anything.
 #
 # runLibrarySync.test.ts is excluded: it expects WebDAV to need Premium, which
@@ -12,6 +13,7 @@ on:
     branches: [fork-release]
     paths:
       - 'apps/readest-app/src/**'
+      - 'apps/readest.koplugin/**'
       - '.github/workflows/fork-tests.yml'
 
 permissions: read-all
@@ -48,3 +50,19 @@ jobs:
             src/__tests__/app/reader/hooks/useFileSync-pullJump.test.ts \
             src/__tests__/app/reader/hooks/useFileSync-data-flow.test.tsx \
             --exclude '**/runLibrarySync.test.ts'
+
+  koplugin:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: install LuaJIT and busted
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y luajit luarocks libsqlite3-dev
+          sudo luarocks --lua-version=5.1 install busted
+          sudo luarocks --lua-version=5.1 install lsqlite3complete
+      - name: syntax check
+        run: node apps/readest.koplugin/scripts/lint-koplugin.mjs
+      - name: busted tests
+        run: node apps/readest.koplugin/scripts/test-koplugin.mjs

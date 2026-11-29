@@ -46,7 +46,8 @@ end
 
 function SupabaseAuthClient:init()
     local Spore = require("Spore")
-    self.client = Spore.new_from_spec(self.service_spec)
+    -- Fork: no request leaves while WebDAV sync is on (readest_cloudguard).
+    self.client = require("readest_cloudguard").wrap(Spore.new_from_spec(self.service_spec))
     
     -- Supabase API headers middleware
     package.loaded["Spore.Middleware.SupabaseHeaders"] = {}

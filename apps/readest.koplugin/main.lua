@@ -14,7 +14,11 @@ local SyncConfig = require("readest_syncconfig")
 local SyncAnnotations = require("readest_syncannotations")
 local SyncStats = require("readest_syncstats")
 local SyncError = require("readest_syncerror")
-local SelfUpdate = require("readest_selfupdate")
+-- Fork: WebDAV progress sync. readest_selfupdate is not loaded: it would
+-- replace this build with the official plugin.
+local CloudGuard = require("readest_cloudguard")
+local Fingerprint = require("readest_epubfingerprint")
+local WebDavClient = require("readest_webdavclient")
 
 local ReadestSync = WidgetContainer:new{
     name = "readest",
@@ -56,6 +60,14 @@ ReadestSync.default_settings = {
     last_sync_at = nil,
     localsend_enabled = true,
     localsend_alias = nil,
+    -- Fork: WebDAV sync, the same server and folder as the Readest app's
+    -- WebDAV settings. While enabled, Readest Cloud is never contacted.
+    webdav_enabled = false,
+    webdav_url = nil,
+    webdav_username = nil,
+    webdav_password = nil,
+    webdav_root_path = nil,
+    webdav_device_id = nil,
 }
 
 -- ── Lifecycle ──────────────────────────────────────────────────────
@@ -71,6 +83,7 @@ function ReadestSync:init()
     if self.settings.supabase_url == "https://readest.supabase.co" then
         self.settings.supabase_url = self.default_settings.supabase_url
     end
+    CloudGuard.blocked = self:webdavOn()
 
     local meta = dofile(self.path .. "/_meta.lua")
     self.installed_version = meta and meta.version and tostring(meta.version)
@@ -92,6 +105,165 @@ function ReadestSync:init()
     -- LocalSend receive (module singleton; re-attaches on context switch).
     self.localsend = require("readest_localsend")
     self.localsend:init(self)
+end
+
+-- ── Fork: WebDAV mode ──────────────────────────────────────────────
+
+-- WebDAV sync is on and has a server to talk to.
+function ReadestSync:webdavOn()
+    local s = self.settings or {}
+    return s.webdav_enabled == true and type(s.webdav_url) == "string" and s.webdav_url ~= ""
+end
+
+-- Signed in to Readest Cloud and allowed to use it (never in WebDAV mode).
+function ReadestSync:cloudOn()
+    return self.settings.access_token ~= nil and not self:webdavOn()
+end
+
+-- Some backend can sync reading progress.
+function ReadestSync:syncOn()
+    return self:webdavOn() or self.settings.access_token ~= nil
+end
+
+-- For the features that only exist on Readest Cloud (notes, statistics,
+-- library). Returns true, after saying so when asked, if the caller must stop.
+function ReadestSync:cloudOnlyFeatureOff(interactive)
+    if not self:webdavOn() then return false end
+    if interactive then
+        UIManager:show(InfoMessage:new{
+            text = _("Only reading progress syncs over WebDAV"),
+            timeout = 3,
+        })
+    end
+    return true
+end
+
+local function newDeviceId()
+    math.randomseed(os.time() + math.floor((os.clock() * 1000000) % 1000000))
+    local hex = {}
+    for i = 1, 16 do hex[i] = string.format("%02x", math.random(0, 255)) end
+    local s = table.concat(hex)
+    return string.format("%s-%s-%s-%s-%s", s:sub(1, 8), s:sub(9, 12), s:sub(13, 16),
+        s:sub(17, 20), s:sub(21, 32))
+end
+
+function ReadestSync:saveSettings()
+    G_reader_settings:saveSetting("readest_sync", self.settings)
+end
+
+function ReadestSync:toggleWebDav()
+    if not self.settings.webdav_enabled and (self.settings.webdav_url or "") == "" then
+        UIManager:show(InfoMessage:new{
+            text = _("Enter the WebDAV server first"),
+            timeout = 3,
+        })
+        return
+    end
+    self.settings.webdav_enabled = not self.settings.webdav_enabled
+    if self.settings.webdav_enabled and not self.settings.webdav_device_id then
+        self.settings.webdav_device_id = newDeviceId()
+    end
+    CloudGuard.blocked = self:webdavOn()
+    self:saveSettings()
+end
+
+function ReadestSync:editWebDavServer(touchmenu_instance)
+    local MultiInputDialog = require("ui/widget/multiinputdialog")
+    local dialog
+    dialog = MultiInputDialog:new{
+        title = _("WebDAV server"),
+        fields = {
+            {
+                description = _("Server address"),
+                text = self.settings.webdav_url or "",
+                hint = "https://example.com/remote.php/dav/files/me",
+            },
+            {
+                description = _("Username"),
+                text = self.settings.webdav_username or "",
+            },
+            {
+                description = _("Password"),
+                text = self.settings.webdav_password or "",
+                text_type = "password",
+            },
+            {
+                description = _("Folder (as in the Readest app)"),
+                text = self.settings.webdav_root_path or "",
+                hint = "/",
+            },
+        },
+        buttons = {
+            {
+                {
+                    text = _("Cancel"),
+                    id = "close",
+                    callback = function() UIManager:close(dialog) end,
+                },
+                {
+                    text = _("Save"),
+                    callback = function()
+                        local fields = dialog:getFields()
+                        local trim = function(s) return ((s or ""):gsub("^%s+", ""):gsub("%s+$", "")) end
+                        self.settings.webdav_url = trim(fields[1])
+                        self.settings.webdav_username = trim(fields[2])
+                        self.settings.webdav_password = fields[3] or ""
+                        self.settings.webdav_root_path = trim(fields[4])
+                        CloudGuard.blocked = self:webdavOn()
+                        self:saveSettings()
+                        UIManager:close(dialog)
+                        if touchmenu_instance then touchmenu_instance:updateItems() end
+                    end,
+                },
+            },
+        },
+    }
+    UIManager:show(dialog)
+    dialog:onShowKeyboard()
+end
+
+function ReadestSync:testWebDav()
+    if (self.settings.webdav_url or "") == "" then
+        UIManager:show(InfoMessage:new{ text = _("Enter the WebDAV server first"), timeout = 3 })
+        return
+    end
+    if NetworkMgr:willRerunWhenOnline(function() self:testWebDav() end) then return end
+    UIManager:show(InfoMessage:new{ text = _("Connecting…"), timeout = 1 })
+    WebDavClient.new({ settings = self.settings }):testConnection(function(ok, body, status)
+        UIManager:show(InfoMessage:new{
+            text = ok and _("Connected to the WebDAV server")
+                or SyncError.withDetail(_("Cannot connect to the WebDAV server"), body, status),
+            timeout = ok and 2 or 5,
+        })
+    end)
+end
+
+function ReadestSync:webDavMenu()
+    return {
+        text = _("WebDAV sync"),
+        sub_item_table = {
+            {
+                text = _("Sync progress over WebDAV"),
+                checked_func = function() return self:webdavOn() end,
+                callback = function() self:toggleWebDav() end,
+                help_text = _("Syncs reading progress with the Readest app through your own WebDAV server, instead of Readest Cloud. While on, the plugin never contacts Readest Cloud."),
+            },
+            {
+                text_func = function()
+                    local url = self.settings.webdav_url
+                    return url and url ~= "" and T(_("Server: %1"), url) or _("Set up server")
+                end,
+                keep_menu_open = true,
+                callback = function(touchmenu_instance) self:editWebDavServer(touchmenu_instance) end,
+            },
+            {
+                text = _("Test connection"),
+                keep_menu_open = true,
+                callback = function() self:testWebDav() end,
+            },
+        },
+        separator = true,
+    }
 end
 
 -- Register Library actions (Open / Push / Pull) — available in both
@@ -123,7 +295,7 @@ function ReadestSync:onDispatcherRegisterReaderActions()
 end
 
 function ReadestSync:onReaderReady()
-    if self.settings.auto_sync and self.settings.access_token then
+    if self.settings.auto_sync and self:syncOn() then
         -- Defer the per-book pull so the reader is interactive first (issue #5006).
         self:scheduleBackgroundPull(BACKGROUND_PULL_DELAY)
     end
@@ -141,7 +313,7 @@ function ReadestSync:scheduleBackgroundPull(delay)
         self.background_pull_task = nil
         self:pullBookConfig(false)
         self:pullBookNotes(false)
-        if self.settings.auto_sync and self.settings.access_token then
+        if self.settings.auto_sync and self:cloudOn() then
             self:pullBookStats(false)
         end
     end
@@ -164,7 +336,7 @@ function ReadestSync:scheduleWakePull(checks)
         end
         self.background_pull_task = function()
             self.background_pull_task = nil
-            if self.settings.auto_sync and self.settings.access_token and self.ui.document then
+            if self.settings.auto_sync and self:syncOn() and self.ui.document then
                 self:scheduleWakePull(checks + 1)
             end
         end
@@ -255,6 +427,7 @@ function ReadestSync:addToReadest(file, opts)
     local lfs    = require("libs/libkoreader-lfs")
     local util   = require("util")
 
+    if self:cloudOnlyFeatureOff(not opts.silent) then return end
     if not self.settings.access_token then
         if not opts.silent then
             UIManager:show(InfoMessage:new{
@@ -436,6 +609,7 @@ end
 -- Readest" or a cloud pull — and uploadBook needs one for the hash, format
 -- and file path. So we create the row first, exactly as addToReadest does.
 function ReadestSync:uploadCurrentBook()
+    if self:cloudOnlyFeatureOff(true) then return end
     if not self.settings.access_token then
         UIManager:show(InfoMessage:new{
             text = _("Sign in to Readest first."), timeout = 3,
@@ -586,6 +760,7 @@ function ReadestSync:addToMainMenu(menu_items)
         sorting_hint = "tools",
         text = _("Readest"),
         sub_item_table = {
+            self:webDavMenu(),
             {
                 text = _("Auto sync"),
                 checked_func = function() return self.settings.auto_sync end,
@@ -598,6 +773,7 @@ function ReadestSync:addToMainMenu(menu_items)
                     return SyncAuth:needsLogin(self.settings) and _("Log in Readest Account")
                         or T(_("Log out as %1"), self.settings.user_name or "")
                 end,
+                enabled_func = function() return not self:webdavOn() end,
                 callback_func = function()
                     if SyncAuth:needsLogin(self.settings) then
                         return function(menu)
@@ -614,7 +790,7 @@ function ReadestSync:addToMainMenu(menu_items)
             {
                 text = _("Readest library"),
                 enabled_func = function()
-                    return self.settings.access_token ~= nil and self.settings.user_id ~= nil
+                    return self:cloudOn() and self.settings.user_id ~= nil
                 end,
                 callback = function()
                     self:openLibrary()
@@ -623,7 +799,7 @@ function ReadestSync:addToMainMenu(menu_items)
             {
                 text = _("Push stats now"),
                 enabled_func = function()
-                    return self.settings.access_token ~= nil and self.settings.user_id ~= nil
+                    return self:cloudOn() and self.settings.user_id ~= nil
                 end,
                 callback = function()
                     self:pushBookStats(true)
@@ -632,7 +808,7 @@ function ReadestSync:addToMainMenu(menu_items)
             {
                 text = _("Pull stats now"),
                 enabled_func = function()
-                    return self.settings.access_token ~= nil and self.settings.user_id ~= nil
+                    return self:cloudOn() and self.settings.user_id ~= nil
                 end,
                 callback = function()
                     self:pullBookStats(true)
@@ -641,7 +817,7 @@ function ReadestSync:addToMainMenu(menu_items)
             {
                 text = _("Push reading progress now"),
                 enabled_func = function()
-                    return self.settings.access_token ~= nil and self.ui.document ~= nil
+                    return self:syncOn() and self.ui.document ~= nil
                 end,
                 callback = function()
                     self:pushBookConfig(true)
@@ -650,7 +826,7 @@ function ReadestSync:addToMainMenu(menu_items)
             {
                 text = _("Pull reading progress now"),
                 enabled_func = function()
-                    return self.settings.access_token ~= nil and self.ui.document ~= nil
+                    return self:syncOn() and self.ui.document ~= nil
                 end,
                 callback = function()
                     self:pullBookConfig(true)
@@ -659,7 +835,7 @@ function ReadestSync:addToMainMenu(menu_items)
             {
                 text = _("Upload current book to Readest"),
                 enabled_func = function()
-                    return self.settings.access_token ~= nil and self.ui.document ~= nil
+                    return self:cloudOn() and self.ui.document ~= nil
                 end,
                 callback = function()
                     self:uploadCurrentBook()
@@ -669,7 +845,7 @@ function ReadestSync:addToMainMenu(menu_items)
             {
                 text = _("Push annotations now"),
                 enabled_func = function()
-                    return self.settings.access_token ~= nil and self.ui.document ~= nil
+                    return self:cloudOn() and self.ui.document ~= nil
                 end,
                 callback = function()
                     self:pushBookNotes(true)
@@ -678,7 +854,7 @@ function ReadestSync:addToMainMenu(menu_items)
             {
                 text = _("Pull annotations now"),
                 enabled_func = function()
-                    return self.settings.access_token ~= nil and self.ui.document ~= nil
+                    return self:cloudOn() and self.ui.document ~= nil
                 end,
                 callback = function()
                     self:pullBookNotes(true)
@@ -687,7 +863,7 @@ function ReadestSync:addToMainMenu(menu_items)
             {
                 text = _("Full sync all annotations"),
                 enabled_func = function()
-                    return self.settings.access_token ~= nil and self.ui.document ~= nil
+                    return self:cloudOn() and self.ui.document ~= nil
                 end,
                 callback = function()
                     self:fullSyncBookNotes()
@@ -723,16 +899,13 @@ function ReadestSync:addToMainMenu(menu_items)
                 enabled_func = function() return false end,
                 separator = true,
             },
+            -- Fork: no "Check for update"; it would install the official
+            -- plugin over this one. Updates come from the fork's releases.
             {
                 text_func = function()
-                    if self.installed_version then
-                        return T(_("Check for update (v%1)"), self.installed_version)
-                    end
-                    return _("Check for update")
+                    return T(_("Version %1"), self.installed_version or "?")
                 end,
-                callback = function()
-                    SelfUpdate:checkForUpdate(self.path, self.installed_version)
-                end,
+                enabled_func = function() return false end,
             },
         }
     }
@@ -740,7 +913,21 @@ end
 
 -- ── Sync helpers (thin wrappers around modules) ────────────────────
 
+-- Fork: the client for reading progress: WebDAV in WebDAV mode, otherwise
+-- Readest Cloud.
+function ReadestSync:progressClient(interactive)
+    if self:webdavOn() then
+        return WebDavClient.new({
+            settings = self.settings,
+            fingerprint = Fingerprint.forDocument(self.ui),
+        })
+    end
+    return self:ensureClient(interactive)
+end
+
+-- The Readest Cloud client; never built in WebDAV mode.
 function ReadestSync:ensureClient(interactive)
+    if self:webdavOn() then return nil end
     if self.settings.auth_required then
         if interactive then SyncAuth:showLoginPrompt(self.settings, self.path) end
         return nil
@@ -862,7 +1049,7 @@ function ReadestSync:pushBookConfig(interactive, closing, retrying)
         return
     end
 
-    local client = self:ensureClient(interactive)
+    local client = self:progressClient(interactive)
     if not client then return end
 
     local document = self.ui.document
@@ -872,7 +1059,7 @@ function ReadestSync:pushBookConfig(interactive, closing, retrying)
             if self.ui.document ~= document then return end
             self.progress_pending = not success or nil
             if not success and not interactive and not closing and not retrying
-                    and self.settings.auto_sync and self.settings.access_token and not self.delayed_push_task then
+                    and self.settings.auto_sync and self:syncOn() and not self.delayed_push_task then
                 self.delayed_push_task = function()
                     self.delayed_push_task = nil
                     self:pushBookConfig(false, false, true)
@@ -892,7 +1079,7 @@ function ReadestSync:pullBookConfig(interactive)
         return
     end
 
-    local client = self:ensureClient(interactive)
+    local client = self:progressClient(interactive)
     if not client then return end
 
     SyncConfig:pull(self.ui, self.settings, client, book_hash, meta_hash, interactive)
@@ -901,6 +1088,7 @@ end
 -- ── Reading statistics sync ────────────────────────────────────────
 
 function ReadestSync:pushBookStats(interactive)
+    if self:cloudOnlyFeatureOff(interactive) then return end
     logger.dbg("ReadestStats pushBookStats: triggered, interactive=" .. tostring(interactive))
     if interactive and NetworkMgr:willRerunWhenOnline(function() self:pushBookStats(interactive) end) then
         return
@@ -914,6 +1102,7 @@ function ReadestSync:pushBookStats(interactive)
 end
 
 function ReadestSync:pullBookStats(interactive)
+    if self:cloudOnlyFeatureOff(interactive) then return end
     logger.dbg("ReadestStats pullBookStats: triggered, interactive=" .. tostring(interactive))
     if self:willRerunPullWhenOnline(interactive, function() self:pullBookStats(interactive) end) then
         return
@@ -929,6 +1118,7 @@ end
 -- ── Annotation sync ────────────────────────────────────────────────
 
 function ReadestSync:pushBookNotes(interactive, full_sync)
+    if self:cloudOnlyFeatureOff(interactive) then return end
     if interactive and NetworkMgr:willRerunWhenOnline(function() self:pushBookNotes(interactive, full_sync) end) then
         return
     end
@@ -940,6 +1130,7 @@ function ReadestSync:pushBookNotes(interactive, full_sync)
 end
 
 function ReadestSync:pullBookNotes(interactive, full_sync)
+    if self:cloudOnlyFeatureOff(interactive) then return end
     local book_hash, meta_hash = self:getBookIdentifiers()
     if not book_hash or not meta_hash then return end
 
@@ -995,6 +1186,7 @@ function ReadestSync:onReadestSyncFullSyncAnnotations()
 end
 
 function ReadestSync:openLibrary()
+    if self:cloudOnlyFeatureOff(true) then return end
     if not self.settings.access_token or not self.settings.user_id then
         UIManager:show(InfoMessage:new{ text = _("Please login first"), timeout = 2 })
         return
@@ -1072,6 +1264,7 @@ end
 -- metadata / group_id — see syncbooks.syncBooks docstring + issue #4138.
 -- Interactive=true shows toast feedback.
 function ReadestSync:syncBooksLibrary(mode, interactive)
+    if self:cloudOnlyFeatureOff(interactive) then return end
     if not self.settings.access_token or not self.settings.user_id then
         if interactive then
             UIManager:show(InfoMessage:new{ text = _("Please login first"), timeout = 2 })
@@ -1125,6 +1318,7 @@ end
 -- single-book push preserves them — no explicit-null wipe (issue #4138), same
 -- as the existing interactive "push" path.
 function ReadestSync:pushOpenBook(interactive)
+    if self:cloudOnlyFeatureOff(interactive) then return end
     if not (self.settings.access_token and self.settings.user_id) then return end
     local touched = self:touchOpenBook()
     if not touched then return end
@@ -1147,11 +1341,12 @@ function ReadestSync:pushOpenBook(interactive)
 end
 
 function ReadestSync:onCloseDocument()
-    if not (self.settings.auto_sync and self.settings.access_token) then
+    if not (self.settings.auto_sync and self:syncOn()) then
         return
     end
     local function push()
         self:pushBookConfig(false, true)
+        if self:webdavOn() then return end
         self:pushBookNotes(false)
         self:pushBookStats(false)
         self:pushOpenBook(false)
@@ -1180,7 +1375,7 @@ function ReadestSync:onReadestPullBooks()
 end
 
 function ReadestSync:onPageUpdate(page)
-    if self.settings.auto_sync and self.settings.access_token and page then
+    if self.settings.auto_sync and self:syncOn() and page then
         if self.delayed_push_task then
             UIManager:unschedule(self.delayed_push_task)
         end
@@ -1206,7 +1401,7 @@ function ReadestSync:onResume()
     if self.localsend and self.settings.localsend_enabled and NetworkMgr:isConnected() then
         self.localsend:startService(true)
     end
-    if not (self.settings.auto_sync and self.settings.access_token and self.ui.document) then
+    if not (self.settings.auto_sync and self:syncOn() and self.ui.document) then
         return
     end
     local now = os.time()
@@ -1223,11 +1418,11 @@ function ReadestSync:onAnnotationsModified(items)
     -- deleted item at items[1]. Capture a tombstone now, before the item is gone
     -- for good — the push walk only sees live annotations, so without this the
     -- deletion never reaches the server (issue #4119, push direction).
-    if self.settings.access_token and items and items.index_modified
+    if self:cloudOn() and items and items.index_modified
             and items.index_modified < 0 and items[1] then
         SyncAnnotations:recordDeletion(self.ui.doc_settings, items[1])
     end
-    if self.settings.auto_sync and self.settings.access_token then
+    if self.settings.auto_sync and self:cloudOn() then
         UIManager:nextTick(function()
             self:pushBookNotes(false)
         end)
@@ -1240,7 +1435,7 @@ function ReadestSync:onNetworkConnected()
     if self.settings.localsend_enabled then
         self.localsend:startService(true)
     end
-    if self.progress_pending and self.settings.auto_sync and self.settings.access_token and self.ui.document then
+    if self.progress_pending and self.settings.auto_sync and self:syncOn() and self.ui.document then
         self:pushBookConfig(false)
     end
     -- A background pull (open / wake) was skipped while offline, see
@@ -1248,7 +1443,7 @@ function ReadestSync:onNetworkConnected()
     if not self.pull_pending_offline then
         return
     end
-    if not (self.settings.auto_sync and self.settings.access_token and self.ui.document) then
+    if not (self.settings.auto_sync and self:syncOn() and self.ui.document) then
         return
     end
     self.pull_pending_offline = nil

@@ -42,8 +42,9 @@ end
 
 function ReadestSyncClient:init()
     local Spore = require("Spore")
-    self.client = Spore.new_from_spec(self.service_spec)
-    
+    -- Fork: no request leaves while WebDAV sync is on (readest_cloudguard).
+    self.client = require("readest_cloudguard").wrap(Spore.new_from_spec(self.service_spec))
+
     -- Readest API headers middleware
     package.loaded["Spore.Middleware.ReadestHeaders"] = {}
     require("Spore.Middleware.ReadestHeaders").call = function(args, req)
