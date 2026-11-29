@@ -49,6 +49,16 @@ export interface PairingOptions {
   contentFingerprint: string;
 }
 
+/**
+ * Fork: the xpointer of a position written by KOReader, which has no CFI. A
+ * Readest write carries a location (and an xpointer beside it), so this is
+ * undefined for it.
+ */
+const xpointerOnlyPosition = (remote: RemoteBookConfig): string | undefined => {
+  const { location, xpointer } = remote.config;
+  return !location && xpointer ? xpointer : undefined;
+};
+
 const noteStamp = ({ id, updatedAt, deletedAt }: BookNote) =>
   `${id}:${updatedAt}:${deletedAt ?? 0}`;
 
@@ -71,6 +81,12 @@ export interface PullResult {
   mergedNotes?: BookNote[];
   /** The remote's writerDeviceId, useful for diagnostics. */
   remoteDeviceId?: string;
+  /**
+   * Fork: set when the newest position came from KOReader, which writes only
+   * an xpointer. `mergedConfig.location` is then still this device's old CFI;
+   * the caller converts this xpointer against the open book and replaces it.
+   */
+  remoteXPointer?: string;
 }
 
 export interface PushBookFileResult {
@@ -340,15 +356,26 @@ export class FileSyncEngine {
     if (!remote && paired.length === 0) return { applied: false };
     let config = localConfig;
     let notes: BookNote[] = localConfig.booknotes ?? [];
+    let remoteXPointer: string | undefined;
     for (const r of remote ? [remote, ...paired] : paired) {
+      // Same tie rule as mergeBookConfig: the remote's scalars win at >=. A tie
+      // with the same xpointer is a KOReader position this device already
+      // took (the merge copied its stamp and xpointer here), so it isn't
+      // converted again on every pull.
+      const remoteUpdated = r.config.updatedAt ?? r.updatedAt;
+      const localUpdated = config.updatedAt ?? 0;
+      const remoteWins = remoteUpdated >= localUpdated;
+      const alreadyTaken = remoteUpdated === localUpdated && r.config.xpointer === config.xpointer;
       ({ config, notes } = mergeBookConfig(config, r));
+      if (remoteWins) remoteXPointer = alreadyTaken ? undefined : xpointerOnlyPosition(r);
     }
     return {
       applied: true,
-      changed: configChanged(localConfig, config, notes),
+      changed: configChanged(localConfig, config, notes) || remoteXPointer !== undefined,
       mergedConfig: config,
       mergedNotes: notes,
       remoteDeviceId: remote?.writerDeviceId ?? paired[0]?.writerDeviceId,
+      ...(remoteXPointer ? { remoteXPointer } : {}),
     };
   }
 

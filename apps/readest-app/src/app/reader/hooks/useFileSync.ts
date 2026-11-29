@@ -9,7 +9,8 @@ import { useQuotaStats } from '@/hooks/useQuotaStats';
 import { useTranslation } from '@/hooks/useTranslation';
 import { debounce } from '@/utils/debounce';
 import { eventDispatcher } from '@/utils/event';
-import type { BookNote } from '@/types/book';
+import { FIXED_LAYOUT_FORMATS, type BookConfig, type BookNote } from '@/types/book';
+import { getCFIFromXPointer, getXPointerFromCFI } from '@/utils/xcfi';
 import { recordFlow } from '@/services/sync/dataFlow/log';
 import { FileSyncEngine, type PairingOptions } from '@/services/sync/file/engine';
 import { computeContentFingerprint } from '@/services/sync/file/pairing';
@@ -193,6 +194,68 @@ export const useFileSync = (bookKey: string) => {
     [sliceFor, getBookData, bookKey],
   );
 
+  /**
+   * Fork: the config to push, with `xpointer` (KOReader's form of the
+   * position) converted from the current location, so the koplugin can read
+   * a position Readest wrote. The stored xpointer may be one KOReader sent
+   * earlier, so it's never pushed as is: if the conversion fails, the push
+   * carries '' (which KOReader skips) beside the location.
+   */
+  const withCurrentXPointer = useCallback(
+    async (config: BookConfig): Promise<BookConfig> => {
+      const bookData = getBookData(bookKey);
+      const book = bookData?.book;
+      if (!book || !config.location || FIXED_LAYOUT_FORMATS.has(book.format)) {
+        return { ...config, xpointer: '' };
+      }
+      try {
+        const view = getView(bookKey);
+        const contents = view?.renderer.getContents() ?? [];
+        const primaryIndex = view?.renderer.primaryIndex;
+        const content = contents.find((x) => x.index === primaryIndex) ?? contents[0];
+        const { xpointer } = await getXPointerFromCFI(
+          config.location,
+          content?.doc,
+          content?.index || 0,
+          bookData?.bookDoc ?? undefined,
+          book.format,
+        );
+        return { ...config, xpointer };
+      } catch (e) {
+        console.warn('file sync: CFI to XPointer failed', e);
+        return { ...config, xpointer: '' };
+      }
+    },
+    [bookKey, getBookData, getView],
+  );
+
+  /** Fork: the CFI of a KOReader xpointer in the open book, or null. */
+  const cfiFromXPointer = useCallback(
+    async (xpointer: string): Promise<string | null> => {
+      const bookData = getBookData(bookKey);
+      if (!bookData?.book || !bookData.bookDoc || FIXED_LAYOUT_FORMATS.has(bookData.book.format)) {
+        return null;
+      }
+      try {
+        const view = getView(bookKey);
+        const contents = view?.renderer.getContents() ?? [];
+        const primaryIndex = view?.renderer.primaryIndex;
+        const content = contents.find((x) => x.index === primaryIndex) ?? contents[0];
+        const cfi = await getCFIFromXPointer(
+          xpointer,
+          content?.doc,
+          content?.index,
+          bookData.bookDoc,
+        );
+        return cfi || null;
+      } catch (e) {
+        console.warn('file sync: XPointer to CFI failed', e);
+        return null;
+      }
+    },
+    [bookKey, getBookData, getView],
+  );
+
   // Read latest settings from the store (not the closure) when patching a
   // backend's slice: pull → push can fire back-to-back when a book opens, and
   // a closure-based merge could clobber a sibling write.
@@ -336,9 +399,10 @@ export const useFileSync = (bookKey: string) => {
   const pushNow = useCallback(async () => {
     if (!isReady) return;
     if (useReaderStore.getState().getViewState(bookKey)?.previewMode) return;
-    const config = getConfig(bookKey);
+    const storedConfig = getConfig(bookKey);
     const book = getBookData(bookKey)?.book;
-    if (!config || !book) return;
+    if (!storedConfig || !book) return;
+    const config = await withCurrentXPointer(storedConfig);
 
     const pushedKinds: FileSyncBackendKind[] = [];
     for (const { kind, engine } of engines) {
@@ -384,6 +448,7 @@ export const useFileSync = (bookKey: string) => {
     engines,
     getConfig,
     getBookData,
+    withCurrentXPointer,
     allowsPush,
     sliceFor,
     pairingFor,
@@ -490,6 +555,7 @@ export const useFileSync = (bookKey: string) => {
     let working = config;
     let applied = false;
     let mergedNotes: BookNote[] | undefined;
+    let remoteXPointer: string | undefined;
     const pulledKinds: FileSyncBackendKind[] = [];
 
     for (const { kind, engine } of engines) {
@@ -524,6 +590,8 @@ export const useFileSync = (bookKey: string) => {
             location: before.location,
             xpointer: before.xpointer,
           };
+        } else if (result.remoteXPointer) {
+          remoteXPointer = result.remoteXPointer;
         }
         if (!wantNotes) {
           merged = { ...merged, booknotes: before.booknotes };
@@ -544,6 +612,20 @@ export const useFileSync = (bookKey: string) => {
 
     if (pulledKinds.length > 0) await updateLastSyncedAt(pulledKinds, Date.now());
     if (!applied) return false;
+
+    // Fork: KOReader wrote the newest position as an xpointer only; turn it
+    // into a CFI here, where the book is open. If it can't be resolved, keep
+    // this device's position rather than a page number from KOReader's own
+    // pagination, which would land in the wrong place.
+    if (remoteXPointer) {
+      const cfi = await cfiFromXPointer(remoteXPointer);
+      if (cfi) {
+        working = { ...working, location: cfi };
+      } else {
+        working = { ...working, location: config.location, progress: config.progress };
+        eventDispatcher.dispatch('hint', { bookKey, message: _('Sync failed') });
+      }
+    }
 
     // Surface merged notes through the live view so highlights re-appear /
     // disappear without waiting for the next render pass. `mergedNotes` is
@@ -607,6 +689,7 @@ export const useFileSync = (bookKey: string) => {
     allowsPull,
     sliceFor,
     pairingFor,
+    cfiFromXPointer,
     updateLastSyncedAt,
     envConfig,
     settings,

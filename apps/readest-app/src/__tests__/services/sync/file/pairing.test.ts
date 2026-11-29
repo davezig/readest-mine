@@ -128,6 +128,12 @@ const configPath = (hash: string) => `/Readest/books/${hash}/config.json`;
 const pairPath = (hash: string) => buildPairFilePath('/', META, hash);
 
 describe('computeContentFingerprint', () => {
+  // The koplugin computes the same fingerprint in Lua and its spec checks this
+  // exact value, so the two can't drift apart unnoticed.
+  test('is md5 of "<path>\\t<size>" lines in reading order', () => {
+    expect(FP).toBe('60a4591448f4e0bd56d8a8949f7939d9');
+  });
+
   test('is the same for identical chapter lists', () => {
     expect(computeContentFingerprint(SECTIONS.map((s) => ({ ...s })))).toBe(FP);
   });
