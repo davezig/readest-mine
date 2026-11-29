@@ -1,7 +1,7 @@
 import { Book, BookConfig, BookNote } from '@/types/book';
 import type { ProgressHandler } from '@/utils/transfer';
 import { isAudiobook } from '@/utils/audiobook';
-import { FileHead, FileSyncError, FileSyncProvider } from './provider';
+import { FileEntry, FileHead, FileSyncError, FileSyncProvider } from './provider';
 import { LocalStore } from './localStore';
 import {
   ancestorsOf,
@@ -11,6 +11,8 @@ import {
   buildBookDirPath,
   buildBookFilePath,
   buildLibraryPath,
+  buildPairDirPath,
+  buildPairFilePath,
   SYNC_BOOKS_DIR,
   SYNC_BOOK_CONFIG_FILE,
   SYNC_BOOK_COVER_FILE,
@@ -20,8 +22,15 @@ import {
   parseRemotePayload,
   parseRemoteLibraryIndex,
   stripDeviceLocalFields,
+  RemoteBookConfig,
   RemoteLibraryIndex,
 } from './wire';
+import {
+  bookHashFromPairEntryName,
+  buildPairEntry,
+  parsePairEntry,
+  toPairedPayload,
+} from './pairing';
 import {
   isRemoteBookClockNewer,
   isRemoteBookRowNewer,
@@ -33,6 +42,12 @@ import {
 } from './merge';
 
 export type SyncStrategy = 'silent' | 'send' | 'receive';
+
+/** Fork: enables paired-copy sync for one book (see pairing.ts). */
+export interface PairingOptions {
+  /** This file's content fingerprint; only copies with the same one pair. */
+  contentFingerprint: string;
+}
 
 const noteStamp = ({ id, updatedAt, deletedAt }: BookNote) =>
   `${id}:${updatedAt}:${deletedAt ?? 0}`;
@@ -311,18 +326,104 @@ export class FileSyncEngine {
    * the merged config back (so the engine stays free of store-write side
    * effects here). `applied: false` when the remote file is absent/malformed.
    */
-  async pullBookConfig(book: Book, localConfig: BookConfig): Promise<PullResult> {
+  async pullBookConfig(
+    book: Book,
+    localConfig: BookConfig,
+    pairing?: PairingOptions,
+  ): Promise<PullResult> {
     const path = buildBookConfigPath(this.provider.rootPath, book.hash);
     const remote = parseRemotePayload(await this.provider.readText(path));
-    if (!remote) return { applied: false };
-    const { config, notes } = mergeBookConfig(localConfig, remote);
+    // Fork: paired copies merge after this file's own config. Each merge is
+    // last-writer-wins on updatedAt, so the newest position across all copies
+    // ends up on top, and notes are unioned by id.
+    const paired = pairing ? await this.pullPairedConfigs(book, pairing) : [];
+    if (!remote && paired.length === 0) return { applied: false };
+    let config = localConfig;
+    let notes: BookNote[] = localConfig.booknotes ?? [];
+    for (const r of remote ? [remote, ...paired] : paired) {
+      ({ config, notes } = mergeBookConfig(config, r));
+    }
     return {
       applied: true,
       changed: configChanged(localConfig, config, notes),
       mergedConfig: config,
       mergedNotes: notes,
-      remoteDeviceId: remote.writerDeviceId,
+      remoteDeviceId: remote?.writerDeviceId ?? paired[0]?.writerDeviceId,
     };
+  }
+
+  /**
+   * Fork: configs of this book's paired copies, the other files listed under
+   * `pairs/<metaHash>/` with the same content fingerprint. Best-effort: a
+   * missing directory or an unreadable copy is skipped, never thrown, so
+   * pairing can't break this file's own sync. Auth failures still throw.
+   */
+  async pullPairedConfigs(book: Book, pairing: PairingOptions): Promise<RemoteBookConfig[]> {
+    const metaHash = book.metaHash;
+    if (!metaHash) return [];
+    const rethrowAuth = (e: unknown) => {
+      if (e instanceof FileSyncError && e.code === 'AUTH_FAILED') throw e;
+    };
+    let entries: FileEntry[];
+    try {
+      entries = await this.provider.list(buildPairDirPath(this.provider.rootPath, metaHash));
+    } catch (e) {
+      rethrowAuth(e);
+      return [];
+    }
+    const out: RemoteBookConfig[] = [];
+    for (const entry of entries) {
+      if (entry.isDirectory) continue;
+      const otherHash = bookHashFromPairEntryName(entry.name);
+      if (!otherHash || otherHash === book.hash) continue;
+      try {
+        const pair = parsePairEntry(await this.provider.readText(entry.path));
+        if (
+          !pair ||
+          pair.bookHash !== otherHash ||
+          pair.metaHash !== metaHash ||
+          pair.contentFingerprint !== pairing.contentFingerprint
+        ) {
+          continue;
+        }
+        const remote = parseRemotePayload(
+          await this.provider.readText(buildBookConfigPath(this.provider.rootPath, otherHash)),
+        );
+        if (remote) out.push(toPairedPayload(remote));
+      } catch (e) {
+        rethrowAuth(e);
+        console.warn('file sync: paired copy skipped', otherHash, e);
+      }
+    }
+    return out;
+  }
+
+  /** Fork: books whose pointer this engine instance has already written. */
+  private readonly pairEntriesWritten = new Set<string>();
+
+  /**
+   * Fork: publish this book's pointer at `pairs/<metaHash>/<bookHash>.json`
+   * so its copies can find it. A book's fingerprint never changes, so one
+   * write per engine instance is enough.
+   */
+  async pushPairEntry(book: Book, pairing: PairingOptions): Promise<void> {
+    const metaHash = book.metaHash;
+    if (!metaHash) return;
+    const key = `${book.hash}:${pairing.contentFingerprint}`;
+    if (this.pairEntriesWritten.has(key)) return;
+    const dirPath = buildPairDirPath(this.provider.rootPath, metaHash);
+    const path = buildPairFilePath(this.provider.rootPath, metaHash, book.hash);
+    const dirs = [...ancestorsOf(`${dirPath}/.placeholder`), dirPath];
+    await this.ensureDirs(dirs);
+    const body = JSON.stringify(buildPairEntry(book.hash, metaHash, pairing.contentFingerprint));
+    try {
+      await this.provider.writeText(path, body);
+    } catch (e) {
+      if (!(e instanceof FileSyncError && e.status === 409)) throw e;
+      await this.ensureDirs(dirs);
+      await this.provider.writeText(path, body);
+    }
+    this.pairEntriesWritten.add(key);
   }
 
   /**

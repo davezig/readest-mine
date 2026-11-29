@@ -27,6 +27,7 @@ export interface FileSyncFormSettings {
   enabled?: boolean;
   syncBooks?: boolean;
   syncFonts?: boolean;
+  pairCopies?: boolean;
   fullSync?: boolean;
   strategy?: KOSyncStrategy;
   deviceId?: string;
@@ -98,6 +99,7 @@ const FileSyncForm: React.FC<FileSyncFormProps> = ({
 
   const handleToggleSyncBooks = () => persist({ syncBooks: !(stored.syncBooks ?? false) });
   const handleToggleSyncFonts = () => persist({ syncFonts: !(stored.syncFonts ?? true) });
+  const handleTogglePairCopies = () => persist({ pairCopies: !(stored.pairCopies ?? true) });
   const handleToggleFullSync = () => persist({ fullSync: !(stored.fullSync ?? false) });
   const handleStrategyChange = async (e: React.ChangeEvent<HTMLSelectElement>) => {
     await persist({ strategy: e.target.value as KOSyncStrategy });
@@ -207,6 +209,12 @@ const FileSyncForm: React.FC<FileSyncFormProps> = ({
         description={_('Syncs custom font files with this provider')}
         checked={stored.syncFonts ?? true}
         onChange={handleToggleSyncFonts}
+      />
+      <SettingsSwitchRow
+        label={_('Sync Paired Copies')}
+        description={_('Shares progress between copies of a book with identical text')}
+        checked={stored.pairCopies ?? true}
+        onChange={handleTogglePairCopies}
       />
       <SettingsSwitchRow
         label={_('Full Sync')}

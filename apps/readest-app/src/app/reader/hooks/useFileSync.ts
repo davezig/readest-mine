@@ -11,7 +11,8 @@ import { debounce } from '@/utils/debounce';
 import { eventDispatcher } from '@/utils/event';
 import type { BookNote } from '@/types/book';
 import { recordFlow } from '@/services/sync/dataFlow/log';
-import { FileSyncEngine } from '@/services/sync/file/engine';
+import { FileSyncEngine, type PairingOptions } from '@/services/sync/file/engine';
+import { computeContentFingerprint } from '@/services/sync/file/pairing';
 import { FileSyncError } from '@/services/sync/file/provider';
 import { createAppLocalStore } from '@/services/sync/file/appLocalStore';
 import {
@@ -175,6 +176,23 @@ export const useFileSync = (bookKey: string) => {
     [sliceFor],
   );
 
+  /**
+   * Fork: paired-copy options for this book on one backend, or undefined when
+   * pairing is off or the book can't be fingerprinted (not an EPUB, no
+   * metaHash, unknown chapter sizes). See services/sync/file/pairing.ts.
+   */
+  const pairingFor = useCallback(
+    (kind: FileSyncBackendKind): PairingOptions | undefined => {
+      if (sliceFor(kind)?.pairCopies === false) return undefined;
+      const bookData = getBookData(bookKey);
+      const book = bookData?.book;
+      if (!book || book.format !== 'EPUB' || !book.metaHash) return undefined;
+      const contentFingerprint = computeContentFingerprint(bookData?.bookDoc?.sections);
+      return contentFingerprint ? { contentFingerprint } : undefined;
+    },
+    [sliceFor, getBookData, bookKey],
+  );
+
   // Read latest settings from the store (not the closure) when patching a
   // backend's slice: pull → push can fire back-to-back when a book opens, and
   // a closure-based merge could clobber a sibling write.
@@ -332,6 +350,16 @@ export const useFileSync = (bookKey: string) => {
       try {
         await engine.pushBookConfig(book, config, ensureDeviceId(kind));
         recordFlow({ ...flowOf(kind, wantProgress), direction: 'push', bookTitle: book.title });
+        // Fork: publish this copy's pointer so paired copies can find it. Its
+        // failure must not count as a failed progress push.
+        const pairing = pairingFor(kind);
+        if (pairing) {
+          try {
+            await engine.pushPairEntry(book, pairing);
+          } catch (e) {
+            console.warn('file sync pair pointer push failed', kind, e);
+          }
+        }
         // This backend's session is proven live — clear its own expired-auth
         // notice without touching a sibling's (still-expired) one.
         authNotifiedRef.current.delete(kind);
@@ -358,6 +386,7 @@ export const useFileSync = (bookKey: string) => {
     getBookData,
     allowsPush,
     sliceFor,
+    pairingFor,
     ensureDeviceId,
     updateLastSyncedAt,
     handleSyncError,
@@ -471,7 +500,7 @@ export const useFileSync = (bookKey: string) => {
       if (!wantProgress && !wantNotes) continue;
       const before = working;
       try {
-        const result = await engine.pullBookConfig(book, working);
+        const result = await engine.pullBookConfig(book, working, pairingFor(kind));
         recordFlow({
           ...flowOf(kind, wantProgress),
           direction: 'pull',
@@ -577,6 +606,7 @@ export const useFileSync = (bookKey: string) => {
     saveConfig,
     allowsPull,
     sliceFor,
+    pairingFor,
     updateLastSyncedAt,
     envConfig,
     settings,

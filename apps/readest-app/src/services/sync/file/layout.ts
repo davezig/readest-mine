@@ -43,6 +43,9 @@ export const SYNC_BOOK_TTS_DIR = 'tts';
 // `fonts/<contentId>/`. Also additive: older clients never read either.
 export const SYNC_FONTS_FILE = 'fonts.json';
 export const SYNC_FONTS_DIR = 'fonts';
+// Fork: paired-copy pointers, `pairs/<metaHash>/<bookHash>.json` (see
+// pairing.ts). Additive: official clients never look inside it.
+export const SYNC_PAIRS_DIR = 'pairs';
 
 /**
  * Normalise the user-entered rootPath so the rest of the code can rely on
@@ -89,6 +92,14 @@ export const buildBookConfigPath = (rootPath: string, bookHash: string): string 
 /** Absolute path of the shared library.json index. */
 export const buildLibraryPath = (rootPath: string): string =>
   join(buildBasePath(rootPath), SYNC_LIBRARY_FILE);
+
+/** Absolute path of the pointer directory for one metaHash. */
+export const buildPairDirPath = (rootPath: string, metaHash: string): string =>
+  join(buildBasePath(rootPath), SYNC_PAIRS_DIR, metaHash);
+
+/** Absolute path of one book's pointer file inside its metaHash directory. */
+export const buildPairFilePath = (rootPath: string, metaHash: string, bookHash: string): string =>
+  join(buildPairDirPath(rootPath, metaHash), `${bookHash}.json`);
 
 /** Absolute path of the fonts.json index. */
 export const buildFontsIndexPath = (rootPath: string): string =>

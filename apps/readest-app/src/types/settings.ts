@@ -291,6 +291,10 @@ export interface WebDAVSettings {
   syncNotes?: boolean;
   syncBooks?: boolean;
   syncFonts?: boolean;
+  // Fork: share progress and notes between copies of a book with the same
+  // metadata and identical chapter files, e.g. a ReadAloud EPUB3 and the same
+  // file with its audio removed (services/sync/file/pairing.ts). Absent = on.
+  pairCopies?: boolean;
   // When true, "Sync now" re-checks every book instead of only those whose
   // local copy differs from the shared library.json index (the default
   // incremental walk). An escape hatch for drift or a first full sync.
@@ -326,6 +330,8 @@ export interface GoogleDriveSettings {
   syncNotes?: boolean;
   syncBooks?: boolean;
   syncFonts?: boolean;
+  /** Fork: see {@link WebDAVSettings.pairCopies}. */
+  pairCopies?: boolean;
   fullSync?: boolean;
   strategy?: KOSyncStrategy;
   deviceId?: string;
@@ -355,6 +361,8 @@ export interface S3Settings {
   syncNotes?: boolean;
   syncBooks?: boolean;
   syncFonts?: boolean;
+  /** Fork: see {@link WebDAVSettings.pairCopies}. */
+  pairCopies?: boolean;
   fullSync?: boolean;
   strategy?: KOSyncStrategy;
   deviceId?: string;
@@ -378,6 +386,8 @@ export interface OneDriveSettings {
   syncNotes?: boolean;
   syncBooks?: boolean;
   syncFonts?: boolean;
+  /** Fork: see {@link WebDAVSettings.pairCopies}. */
+  pairCopies?: boolean;
   fullSync?: boolean;
   strategy?: KOSyncStrategy;
   deviceId?: string;
@@ -398,6 +408,8 @@ export interface ICloudSettings {
   syncNotes?: boolean;
   syncBooks?: boolean;
   syncFonts?: boolean;
+  /** Fork: see {@link WebDAVSettings.pairCopies}. */
+  pairCopies?: boolean;
   fullSync?: boolean;
   strategy?: KOSyncStrategy;
   deviceId?: string;
