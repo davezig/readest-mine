@@ -139,6 +139,12 @@ describe("ReadestSync in WebDAV mode", function()
     local ReadestSync
     before_each(function()
         stubs.reset()
+        -- syncannotations_spec swaps ffi/sha2's preload for one without
+        -- base64_to_bin, which main.lua needs at load time.
+        package.loaded["ffi/sha2"] = {
+            md5 = function(s) return "md5:" .. s end,
+            base64_to_bin = function(s) return s end,
+        }
         ReadestSync = require("main")
     end)
 

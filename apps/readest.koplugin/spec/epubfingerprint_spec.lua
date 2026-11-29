@@ -1,6 +1,12 @@
 require("spec_helper")
--- Before any module that requires ffi/sha2, so it gets the full stub.
 require("spec.koreader_stubs")
+-- syncannotations_spec swaps ffi/sha2's preload for its own; pin the stub
+-- whose md5 returns "md5:" .. input, so the hashed text can be checked.
+package.loaded["ffi/sha2"] = {
+    md5 = function(s) return "md5:" .. s end,
+    base64_to_bin = function(s) return s end,
+}
+package.loaded["readest_epubfingerprint"] = nil
 local Fingerprint = require("readest_epubfingerprint")
 
 -- Fork: the content fingerprint that pairs a ReadAloud EPUB3 with the same
