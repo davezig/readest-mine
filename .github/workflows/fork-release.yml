@@ -1,8 +1,10 @@
 # Fork release: builds only the arm64 Android APK and the KOReader plugin zip,
 # then publishes them as a GitHub release. Manual trigger only.
 #
-# Version: <upstream package.json version>-fork.<run number>, e.g. 0.12.26-fork.57.
-# Android versionCode is the run number, so it always increases and installs
+# Version: <upstream package.json version>.<run number>, e.g. 0.12.26.57. All
+# numbers, because Obtainium/ObtainX keep only the numeric part of a version:
+# "0.12.26-fork.4" and "0.12.26-fork.5" both read as 0.12.26, so a new build
+# looked like the same one. Android versionCode is the run number, so it always increases and installs
 # upgrade in place. Signing uses the keystore in the ANDROID_KEY_* secrets; the
 # job stops if it is missing, so a build never falls back to the debug key.
 name: Fork release
@@ -22,7 +24,7 @@ jobs:
       - id: v
         run: |
           base=$(jq -r .version apps/readest-app/package.json)
-          echo "version=${base}-fork.${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+          echo "version=${base}.${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
 
   build-android:
     needs: version
