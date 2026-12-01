@@ -60,6 +60,14 @@ export interface NarrationDebugState {
 
 type DebugWindow = { __readestNarration?: () => NarrationDebugState };
 
+declare global {
+  namespace NodeJS {
+    interface ProcessEnv {
+      NEXT_PUBLIC_NARRATION_DEBUG?: string;
+    }
+  }
+}
+
 const hashHref = (href: string): string => {
   let h = 0;
   for (let i = 0; i < href.length; i++) h = (Math.imul(31, h) + href.charCodeAt(i)) | 0;
@@ -85,6 +93,7 @@ export class NativeNarrationPlayer {
     this.loopsNatively = !!appService?.isAndroidApp;
     // Debug builds only (the fork debug APK workflow sets the flag). Read-only:
     // lets the inspect monitor see the private flags playback decides on.
+    // Literal dot access: Next.js inlines only `process.env.NEXT_PUBLIC_*` references.
     if (process.env.NEXT_PUBLIC_NARRATION_DEBUG === '1' && typeof window !== 'undefined') {
       (window as unknown as DebugWindow).__readestNarration = () => this.debugState();
     }
