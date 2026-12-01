@@ -1,0 +1,92 @@
+# Fork debug APK: builds a debug arm64 APK of the v0.12.26-fork.4 code so it can be
+# inspected over USB (chrome://inspect). It installs alongside the release because
+# its package name gets a ".debug" suffix, applied only inside this workflow.
+# The main app's Android project is not changed. Manual trigger only, no secrets
+# beyond the public Supabase values the release build also reads, and no release.
+name: Fork debug APK
+
+on:
+  workflow_dispatch:
+
+permissions: read-all
+
+concurrency:
+  group: fork-debug-apk
+  cancel-in-progress: false
+
+jobs:
+  build-android-debug:
+    runs-on: ubuntu-latest
+    timeout-minutes: 110
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The code of the v0.12.26-fork.4 release, not whatever this branch holds.
+          ref: b9e84a1ba796161f97502ab7ce10e13ba502e00f
+      - name: initialize git submodules
+        run: git submodule update --init --recursive
+      - name: setup pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - name: setup node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v6
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: setup Java
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: 'zulu'
+          java-version: '17'
+      - name: setup Android SDK
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4
+        with:
+          packages: 'platform-tools'
+      - name: install NDK
+        run: sdkmanager "ndk;28.2.13676358"
+      - name: install dependencies
+        run: pnpm install --frozen-lockfile --prefer-offline
+      - name: copy pdfjs-dist and simplecc-dist to public directory
+        run: pnpm --filter @readest/readest-app setup-vendors
+      - name: install Rust stable
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+        with:
+          key: android-arm64-debug-cargo
+      - name: create .env.local file for Next.js
+        run: |
+          {
+            echo "NEXT_PUBLIC_SUPABASE_URL=${{ secrets.NEXT_PUBLIC_SUPABASE_URL }}"
+            echo "NEXT_PUBLIC_SUPABASE_ANON_KEY=${{ secrets.NEXT_PUBLIC_SUPABASE_ANON_KEY }}"
+            echo "NEXT_PUBLIC_APP_PLATFORM=tauri"
+          } > apps/readest-app/.env.local
+      - name: build the debug arm64 apk
+        working-directory: apps/readest-app
+        env:
+          NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/28.2.13676358
+        run: |
+          # Same init sequence as fork-release.yml: the committed gen/android is what builds.
+          rm -rf src-tauri/gen/android
+          pnpm tauri android init
+          pnpm tauri icon ../../data/icons/readest-book.png
+          git checkout .
+
+          # Give the debug build its own package and launcher name, so it installs
+          # next to the release. Fails loudly if the debug build type is not found.
+          gradle=src-tauri/gen/android/app/build.gradle.kts
+          perl -0pi -e 's/(getByName\("debug"\) \{\n)/$1            applicationIdSuffix = ".debug"\n            resValue("string", "app_name", "Readest Debug")\n/' "$gradle"
+          grep -q 'applicationIdSuffix = ".debug"' "$gradle" || { echo "debug suffix not applied" >&2; exit 1; }
+
+          pnpm tauri android build --debug -t aarch64
+
+          apk=$(find src-tauri/gen/android/app/build/outputs/apk -name '*-debug.apk' | head -n 1)
+          test -n "$apk"
+          mkdir -p "$RUNNER_TEMP/out"
+          cp "$apk" "$RUNNER_TEMP/out/Readest_fork4_debug_arm64.apk"
+      - name: upload debug apk
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: apk-debug
+          path: ${{ runner.temp }}/out/*.apk
+          if-no-files-found: error
