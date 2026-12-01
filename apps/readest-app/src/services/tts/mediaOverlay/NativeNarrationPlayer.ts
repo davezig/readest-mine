@@ -48,6 +48,18 @@ interface PlayoutEvent {
 // this only corrects drift and does not need to run at the boundary-check rate.
 const POLL_INTERVAL_MS = 250;
 
+export interface NarrationDebugState {
+  href: string | null;
+  ended: boolean;
+  cachePlaying: boolean;
+  userPaused: boolean;
+  pollRunning: boolean;
+  nativeIndex: number;
+  seenIndex: number;
+}
+
+type DebugWindow = { __readestNarration?: () => NarrationDebugState };
+
 const hashHref = (href: string): string => {
   let h = 0;
   for (let i = 0; i < href.length; i++) h = (Math.imul(31, h) + href.charCodeAt(i)) | 0;
@@ -71,6 +83,23 @@ export class NativeNarrationPlayer {
     this.queuesNext = !!appService?.isAndroidApp;
     this.cancelsPendingLoads = !!appService?.isLinuxApp;
     this.loopsNatively = !!appService?.isAndroidApp;
+    // Debug builds only (the fork debug APK workflow sets the flag). Read-only:
+    // lets the inspect monitor see the private flags playback decides on.
+    if (process.env.NEXT_PUBLIC_NARRATION_DEBUG === '1' && typeof window !== 'undefined') {
+      (window as unknown as DebugWindow).__readestNarration = () => this.debugState();
+    }
+  }
+
+  debugState(): NarrationDebugState {
+    return {
+      href: this.#href,
+      ended: this.#ended,
+      cachePlaying: this.#cache.playing,
+      userPaused: this.#userPaused,
+      pollRunning: this.#pollTimer !== null,
+      nativeIndex: this.#nativeIndex,
+      seenIndex: this.#seenIndex,
+    };
   }
 
   static isSupported(appService?: AppService | null): boolean {

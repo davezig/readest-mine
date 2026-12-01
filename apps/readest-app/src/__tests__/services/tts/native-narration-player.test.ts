@@ -300,4 +300,43 @@ describe('NativeNarrationPlayer', () => {
       vi.useRealTimers();
     }
   });
+
+  test('debugState reports the flags the highlight poll depends on', async () => {
+    const player = new NativeNarrationPlayer();
+    expect(player.debugState()).toMatchObject({
+      ended: false,
+      userPaused: true,
+      cachePlaying: false,
+      pollRunning: false,
+      nativeIndex: -1,
+    });
+
+    await player.load('Audio/ch1.mp4', new Blob([new Uint8Array(4)]), 0);
+    await player.play();
+    expect(player.debugState()).toMatchObject({
+      userPaused: false,
+      cachePlaying: true,
+      pollRunning: true,
+      nativeIndex: 0,
+    });
+
+    await player.shutdown();
+  });
+
+  test('exposes window.__readestNarration only when the debug build sets the flag', () => {
+    const hook = () =>
+      (window as unknown as { __readestNarration?: () => unknown }).__readestNarration;
+    try {
+      vi.stubEnv('NEXT_PUBLIC_NARRATION_DEBUG', '');
+      new NativeNarrationPlayer();
+      expect(hook()).toBeUndefined();
+
+      vi.stubEnv('NEXT_PUBLIC_NARRATION_DEBUG', '1');
+      const player = new NativeNarrationPlayer();
+      expect(hook()?.()).toEqual(player.debugState());
+    } finally {
+      vi.unstubAllEnvs();
+      delete (window as unknown as { __readestNarration?: unknown }).__readestNarration;
+    }
+  });
 });

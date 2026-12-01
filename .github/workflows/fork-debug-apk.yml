@@ -71,6 +71,7 @@ jobs:
         working-directory: apps/readest-app
         env:
           NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/28.2.13676358
+          NEXT_PUBLIC_NARRATION_DEBUG: '1'
         run: |
           # Same init sequence as fork-release.yml: the committed gen/android is what builds.
           rm -rf src-tauri/gen/android
