@@ -7,6 +7,11 @@ name: Fork debug APK
 
 on:
   workflow_dispatch:
+  # Runs when this file changes on the working branch. GitHub only offers manual
+  # runs for workflows that exist on the default branch, and this one is not merged.
+  push:
+    branches: [ccr-e0faa8cc-yw4pyt]
+    paths: ['.github/workflows/fork-debug-apk.yml']
 
 permissions: read-all
 
