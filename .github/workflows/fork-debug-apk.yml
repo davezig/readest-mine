@@ -1,17 +1,18 @@
 # Fork debug APK: builds a debug arm64 APK of the v0.12.26-fork.4 code so it can be
 # inspected over USB (chrome://inspect). It installs alongside the release because
-# its package name gets a ".debug" suffix, applied only inside this workflow.
+# its package name is replaced with com.davezig.readestinspect, applied only inside this workflow.
 # The main app's Android project is not changed. Manual trigger only, no secrets
 # beyond the public Supabase values the release build also reads, and no release.
 name: Fork debug APK
 
 on:
   workflow_dispatch:
-  # Runs when this file changes on the working branch. GitHub only offers manual
-  # runs for workflows that exist on the default branch, and this one is not merged.
+  # Runs when this file or the trigger file changes on the working branch. GitHub
+  # only offers manual runs for workflows that exist on the default branch, and
+  # this one is not merged. To start a build, change .github/debug-apk-trigger.txt.
   push:
     branches: [ccr-e0faa8cc-yw4pyt]
-    paths: ['.github/workflows/fork-debug-apk.yml']
+    paths: ['.github/workflows/fork-debug-apk.yml', '.github/debug-apk-trigger.txt']
 
 permissions: read-all
 
@@ -78,17 +79,33 @@ jobs:
           git checkout .
 
           # Give the debug build its own package and launcher name, so it installs
-          # next to the release. Fails loudly if the debug build type is not found.
+          # next to the release. The package is replaced outright, not suffixed: a
+          # suffix did not change the package in the first run. Each edit must match
+          # exactly once, or the build stops.
           gradle=src-tauri/gen/android/app/build.gradle.kts
-          perl -0pi -e 's/(getByName\("debug"\) \{\n)/$1            applicationIdSuffix = ".debug"\n            resValue("string", "app_name", "Readest Debug")\n/' "$gradle"
-          grep -q 'applicationIdSuffix = ".debug"' "$gradle" || { echo "debug suffix not applied" >&2; exit 1; }
+          perl -0pi -e 's/applicationId = "com\.davezig\.readest"/applicationId = "com.davezig.readestinspect"/' "$gradle"
+          perl -0pi -e 's/(getByName\("debug"\) \{\n)/$1            resValue("string", "app_name", "Readest Inspect")\n/' "$gradle"
+          grep -q 'applicationId = "com.davezig.readestinspect"' "$gradle" || { echo "package not replaced" >&2; exit 1; }
+          grep -q 'resValue("string", "app_name", "Readest Inspect")' "$gradle" || { echo "label not set" >&2; exit 1; }
 
           pnpm tauri android build --debug -t aarch64
 
           apk=$(find src-tauri/gen/android/app/build/outputs/apk -name '*-debug.apk' | head -n 1)
           test -n "$apk"
+
+          # Read the package name from the built APK and refuse to upload anything
+          # that still carries the release's package name.
+          aapt2=$(find "$ANDROID_HOME/build-tools" -name aapt2 | sort | tail -n 1)
+          test -n "$aapt2" || { echo "aapt2 not found" >&2; exit 1; }
+          pkg=$("$aapt2" dump badging "$apk" | sed -n "s/^package: name='\([^']*\)'.*/\1/p")
+          echo "built package: $pkg"
+          if [ "$pkg" != "com.davezig.readestinspect" ]; then
+            echo "unexpected package $pkg, expected com.davezig.readestinspect" >&2
+            exit 1
+          fi
+
           mkdir -p "$RUNNER_TEMP/out"
-          cp "$apk" "$RUNNER_TEMP/out/Readest_fork4_debug_arm64.apk"
+          cp "$apk" "$RUNNER_TEMP/out/Readest_Inspect_fork4_debug_arm64.apk"
       - name: upload debug apk
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
