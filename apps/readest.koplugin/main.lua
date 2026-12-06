@@ -294,7 +294,44 @@ function ReadestSync:onDispatcherRegisterReaderActions()
     Dispatcher:registerAction("readest_sync_full_annotations", { category="none", event="ReadestSyncFullSyncAnnotations", title=_("Full sync all readest annotations"), reader=true, separator=true,})
 end
 
+-- Fork (WebDAV): the position clock is the last real page turn, so opening a
+-- book, the view settling after it and the move that applies a pulled position
+-- must not count. A page update inside this window after the reader is ready
+-- is the book still settling.
+local OPEN_SETTLE_SECONDS = 2
+
+-- Where the reader is now, in whatever form changes when the page does.
+function ReadestSync:currentPosition()
+    local ui = self.ui
+    if not (ui and ui.document) then return nil end
+    if ui.document.info and ui.document.info.has_pages then
+        return ui.getCurrentPage and ui:getCurrentPage() or nil
+    end
+    return ui.rolling and ui.rolling:getLastProgress() or nil
+end
+
+-- Record the time of a page turn as this book's position clock (ms), pushed
+-- as the position's updatedAt. Ignores page updates that don't move the
+-- position, ones before the book has settled, and the move made by applying a
+-- pulled position.
+function ReadestSync:notePageTurn()
+    if not self.reading_started then return end
+    local position = self:currentPosition()
+    if position == nil or position == self.last_position then return end
+    self.last_position = position
+    local now = os.time()
+    if now < (self.not_reading_until or 0) or now < (SyncConfig.quiet_until or 0) then return end
+    local doc_settings = self.ui.doc_settings
+    if not doc_settings then return end
+    local state = doc_settings:readSetting("readest_sync") or {}
+    state.progress_clock = now * 1000
+    doc_settings:saveSetting("readest_sync", state)
+end
+
 function ReadestSync:onReaderReady()
+    self.reading_started = true
+    self.not_reading_until = os.time() + OPEN_SETTLE_SECONDS
+    self.last_position = self:currentPosition()
     if self.settings.auto_sync and self:syncOn() then
         -- Defer the per-book pull so the reader is interactive first (issue #5006).
         self:scheduleBackgroundPull(BACKGROUND_PULL_DELAY)
@@ -1375,6 +1412,7 @@ function ReadestSync:onReadestPullBooks()
 end
 
 function ReadestSync:onPageUpdate(page)
+    if page and self:webdavOn() then self:notePageTurn() end
     if self.settings.auto_sync and self:syncOn() and page then
         if self.delayed_push_task then
             UIManager:unschedule(self.delayed_push_task)

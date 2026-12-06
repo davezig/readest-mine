@@ -425,3 +425,52 @@ describe("SyncConfig progress conflicts", function()
         assert.is_nil(ui.doc_settings:readSetting("readest_sync"))
     end)
 end)
+
+-- Fork: in WebDAV mode a position's clock is the last real page turn
+-- (`progress_clock`), not the time of the push. Closing a book that was opened
+-- but not read pushed its old position with a fresh clock, which beat the
+-- position another device had reached since.
+describe("SyncConfig position clock (WebDAV)", function()
+    local ui, events
+    before_each(function()
+        require("spec.koreader_stubs").reset()
+        SyncConfig.quiet_until = nil
+        ui = fakeUI({ checksum = "book", readest_sync = { meta_hash_v1 = "meta" } })
+        events = {}
+        ui.document = { info = { has_pages = true }, getPageCount = function() return 100 end }
+        ui.getCurrentPage = function() return 50 end
+        ui.link = { addCurrentLocationToStack = function() end }
+        ui.handleEvent = function(_, event) events[#events + 1] = event end
+    end)
+    local function push(client, interactive)
+        local sent
+        client.pushChanges = function(_, payload, cb)
+            sent = payload.configs[1]
+            cb(true, {})
+        end
+        SyncConfig:push(ui, {}, client, interactive or false, 0)
+        return sent
+    end
+
+    it("sends the last page turn as the position clock, not the time of the push", function()
+        ui._values.readest_sync.progress_clock = 5000
+        assert.are.equal(5000, push({ uses_position_clock = true }).updatedAt)
+    end)
+    it("sends a zero clock for a book whose page was never turned", function()
+        assert.are.equal(0, push({ uses_position_clock = true }).updatedAt)
+    end)
+    it("leaves the Readest Cloud clock alone", function()
+        ui._values.readest_sync.progress_clock = 5000
+        assert.are.equal(os.time() * 1000, push({}).updatedAt)
+    end)
+    it("makes an explicit push the newest position", function()
+        ui._values.readest_sync.progress_clock = 5000
+        local sent = push({ uses_position_clock = true }, true)
+        assert.are.equal(os.time() * 1000, sent.updatedAt)
+        assert.are.equal(os.time() * 1000, ui._values.readest_sync.progress_clock)
+    end)
+    it("marks the view as moving by a pulled position, so that move is not a page turn", function()
+        assert.is_true(SyncConfig:applyBookConfig(ui, { progress = "[ 80, 100 ]" }, false))
+        assert.is_true(SyncConfig.quiet_until >= os.time())
+    end)
+end)

@@ -8,6 +8,9 @@ local SyncError = require("readest_syncerror")
 local _ = require("readest_i18n")
 
 local SyncConfig = {}
+-- Fork: page updates for this long after a pulled position is applied are the
+-- view landing on it, not the reader turning a page (see main.lua).
+local QUIET_SECONDS = 3
 local push_sequences = setmetatable({}, { __mode = "k" })
 
 -- Readest md5s the NFC-normalized hash source (book.ts getMetadataHashInfo);
@@ -152,7 +155,11 @@ end
 -- Build the sync payload for the open book: its hashes, current page and
 -- page count, plus the xpointer for reflowable documents. Returns nil if
 -- the book can't be identified.
-function SyncConfig:getCurrentBookConfig(ui, store)
+-- position_clock (WebDAV mode): the clock is the last real page turn, as
+-- main.lua records it, never the time of the push. Closing a book that was
+-- opened but not read otherwise pushed its old position with a fresh clock and
+-- beat the position another device had reached. 0 means no page was turned.
+function SyncConfig:getCurrentBookConfig(ui, store, position_clock)
     local book_hash = self:getDocumentIdentifier(ui)
     local meta_hash = self:getMetaHash(ui, store)
     if not book_hash or not meta_hash then
@@ -163,17 +170,23 @@ function SyncConfig:getCurrentBookConfig(ui, store)
         return nil
     end
 
-    local now = os.time() * 1000
-    local clock = (ui.doc_settings:readSetting("readest_sync") or {}).config_clock
-    -- Order local pushes within the same second, but discard clocks carried
-    -- forward from a future server record or a corrected device clock.
-    if type(clock) ~= "number" or clock < now or clock >= now + 1000 then clock = now - 1 end
+    local updated_at
+    if position_clock then
+        updated_at = (ui.doc_settings:readSetting("readest_sync") or {}).progress_clock or 0
+    else
+        local now = os.time() * 1000
+        local clock = (ui.doc_settings:readSetting("readest_sync") or {}).config_clock
+        -- Order local pushes within the same second, but discard clocks carried
+        -- forward from a future server record or a corrected device clock.
+        if type(clock) ~= "number" or clock < now or clock >= now + 1000 then clock = now - 1 end
+        updated_at = clock + 1
+    end
     local config = {
         bookHash = book_hash,
         metaHash = meta_hash,
         progress = "",
         xpointer = "",
-        updatedAt = clock + 1,
+        updatedAt = updated_at,
     }
 
     local current_page = ui:getCurrentPage()
@@ -210,6 +223,7 @@ function SyncConfig:applyBookConfig(ui, config, interactive)
         if not new_page or new_page < 1 or new_page > ui.document:getPageCount() then return false end
         if new_page ~= current_page and (interactive or new_page > current_page) then
             ui.link:addCurrentLocationToStack()
+            self.quiet_until = os.time() + QUIET_SECONDS
             ui:handleEvent(Event:new("GotoPage", new_page))
             self:showSyncedMessage()
             return true
@@ -237,6 +251,7 @@ function SyncConfig:applyBookConfig(ui, config, interactive)
         if cmp_result and (cmp_result > 0
                 or (interactive and cmp_result < 0 and working_xpointer == xpointer)) then
             ui.link:addCurrentLocationToStack()
+            self.quiet_until = os.time() + QUIET_SECONDS
             ui:handleEvent(Event:new("GotoXPointer", working_xpointer))
             self:showSyncedMessage()
             return true
@@ -254,7 +269,15 @@ function SyncConfig:showSyncedMessage()
 end
 
 function SyncConfig:push(ui, settings, client, interactive, last_sync_timestamp, done, store)
-    local config = self:getCurrentBookConfig(ui, store)
+    local position_clock = client.uses_position_clock
+    -- An explicit push says "this is where I am", so it becomes the newest
+    -- position even if no page was turned since the book opened.
+    if position_clock and interactive and ui.doc_settings then
+        local explicit = ui.doc_settings:readSetting("readest_sync") or {}
+        explicit.progress_clock = os.time() * 1000
+        ui.doc_settings:saveSetting("readest_sync", explicit)
+    end
+    local config = self:getCurrentBookConfig(ui, store, position_clock)
     if not config then return last_sync_timestamp end
 
     if interactive then
@@ -267,9 +290,11 @@ function SyncConfig:push(ui, settings, client, interactive, last_sync_timestamp,
     local doc_settings = ui.doc_settings
     push_sequences[doc_settings] = (push_sequences[doc_settings] or 0) + 1
     local sequence = push_sequences[doc_settings]
-    local state = doc_settings:readSetting("readest_sync") or {}
-    state.config_clock = config.updatedAt
-    doc_settings:saveSetting("readest_sync", state)
+    if not position_clock then
+        local state = doc_settings:readSetting("readest_sync") or {}
+        state.config_clock = config.updatedAt
+        doc_settings:saveSetting("readest_sync", state)
+    end
     local payload = {
         books = {},
         notes = {},

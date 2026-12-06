@@ -31,6 +31,8 @@ function WebDavClient.new(opts)
     self.settings = opts.settings
     self.fingerprint = opts.fingerprint
     self.run = opts.run or WebDavClient.runInWorker
+    -- readest_syncconfig.lua sends the last page turn as the position clock.
+    self.uses_position_clock = true
     return self
 end
 
@@ -156,6 +158,8 @@ function WebDavClient:pushChanges(changes, callback)
     end, function(ok, result)
         if ok then
             if write_pair and result and result.pair_ok then pairs_written[pair_key] = true end
+            logger.info("ReadestSync: WebDAV push", result and result.outcome,
+                "position clock", config.updatedAt)
             callback(true, result or {}, 200)
         else
             logger.warn("ReadestSync: WebDAV push failed", result and result.message)
