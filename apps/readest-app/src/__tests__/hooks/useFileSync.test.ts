@@ -485,3 +485,79 @@ describe('useFileSync review fixes', () => {
     expect(saveSettingsMock).toHaveBeenCalledTimes(1);
   });
 });
+
+/**
+ * Fork: the position clock (`progressUpdatedAt`) moves only on a real page turn.
+ * Opening a book restores a location, and applying a pulled position moves the
+ * view; neither is reading, and stamping them let a book opened but not read
+ * overwrite the position another device had reached.
+ */
+describe('useFileSync position clock', () => {
+  const stampCalls = () =>
+    setConfigMock.mock.calls.filter(
+      ([, partial]) => typeof (partial as Partial<BookConfig>).progressUpdatedAt === 'number',
+    );
+  const flush = () =>
+    act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+  test('the location restored on open is not a page turn', async () => {
+    renderHook(() => useFileSync('h1-view1'));
+    await waitFor(() => expect(pushBookConfig).toHaveBeenCalled());
+    await flush();
+    expect(stampCalls()).toHaveLength(0);
+  });
+
+  test('a location change after the view settled stamps the position clock', async () => {
+    let clock = 1_000_000;
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => clock);
+    try {
+      const { rerender } = renderHook(() => useFileSync('h1-view1'));
+      await waitFor(() => expect(pushBookConfig).toHaveBeenCalled());
+
+      clock += 10_000;
+      progressState.location = 'local-loc-2';
+      rerender();
+
+      await waitFor(() => expect(stampCalls()).toHaveLength(1));
+      expect(stampCalls()[0]?.[1]).toEqual({ progressUpdatedAt: clock });
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  test('the view settling right after open is not a page turn', async () => {
+    const { rerender } = renderHook(() => useFileSync('h1-view1'));
+    await waitFor(() => expect(pushBookConfig).toHaveBeenCalled());
+
+    // Layout finishes and the first relocate reports a slightly different CFI.
+    progressState.location = 'local-loc-settled';
+    rerender();
+    await flush();
+
+    expect(stampCalls()).toHaveLength(0);
+  });
+
+  test('a location change caused by applying a pulled position is not a page turn', async () => {
+    routing.backends = ['webdav'];
+    pullBookConfig.mockResolvedValueOnce({
+      applied: true,
+      mergedConfig: { updatedAt: 2, location: 'from-webdav', booknotes: [] },
+    } as never);
+    const { rerender } = renderHook(() => useFileSync('h1-view1'));
+    await waitFor(() =>
+      expect(setConfigMock).toHaveBeenCalledWith(
+        'h1-view1',
+        expect.objectContaining({ location: 'from-webdav' }),
+      ),
+    );
+
+    // The view lands on the start of the synced page.
+    progressState.location = 'from-webdav-page-start';
+    rerender();
+    await flush();
+
+    expect(stampCalls()).toHaveLength(0);
+  });
+});

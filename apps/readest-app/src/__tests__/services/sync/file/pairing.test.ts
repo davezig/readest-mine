@@ -253,6 +253,7 @@ describe('FileSyncEngine.pullBookConfig with pairing', () => {
       },
       {
         updatedAt: 500,
+        progressUpdatedAt: 500,
         location: 'epubcfi(/6/20)',
         progress: [10, 100],
         booknotes: [],

@@ -55,7 +55,13 @@ const pull = (remote: string | null, local: BookConfig) =>
   new FileSyncEngine(provider(remote), fakeStore).pullBookConfig(book, local);
 
 const local = (updatedAt: number, extra: Partial<BookConfig> = {}): BookConfig =>
-  ({ updatedAt, location: LOCAL_CFI, progress: [5, 100], ...extra }) as BookConfig;
+  ({
+    updatedAt,
+    progressUpdatedAt: updatedAt,
+    location: LOCAL_CFI,
+    progress: [5, 100],
+    ...extra,
+  }) as BookConfig;
 
 describe('FileSyncEngine.pullBookConfig with a KOReader position', () => {
   test('flags a newer xpointer-only position for conversion', async () => {

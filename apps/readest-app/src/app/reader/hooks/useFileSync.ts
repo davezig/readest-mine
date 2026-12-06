@@ -92,6 +92,16 @@ const PULL_COOLDOWN_MS = 60_000;
  * lifetime (navigating between books, or progress arriving in two ticks).
  */
 const OPEN_PULL_SKIP_MS = 30_000;
+/**
+ * Fork: a location change inside this window after the first one is the view
+ * settling on open (layout, fonts), not a page turn.
+ */
+const OPEN_SETTLE_MS = 2_000;
+/**
+ * Fork: a location change inside this window after a pulled position is applied
+ * is the view landing on that position, not a page turn.
+ */
+const REMOTE_MOVE_QUIET_MS = 3_000;
 
 /**
  * Whether a pull actually landed a remote reading position: the merged
@@ -138,6 +148,10 @@ export const useFileSync = (bookKey: string) => {
   /** Last successful pull timestamp; gates window-focus and open-book pulls. */
   const lastPulledAtRef = useRef(0);
   const hasPulledOnce = useRef(false);
+  /** Fork: the previous location, to tell a page turn from the first one on open. */
+  const previousLocationRef = useRef<string | undefined>(undefined);
+  /** Fork: location changes before this time are not page turns. */
+  const notReadingUntilRef = useRef(0);
   /** Backends whose book binary this instance already pushed. */
   const fileSyncedRef = useRef(new Set<FileSyncBackendKind>());
   /** Backends whose cover this instance already pushed. */
@@ -412,7 +426,9 @@ export const useFileSync = (bookKey: string) => {
       const wantNotes = ps?.syncNotes ?? true;
       if (!wantProgress && !wantNotes) continue;
       try {
-        await engine.pushBookConfig(book, config, ensureDeviceId(kind));
+        await engine.pushBookConfig(book, config, ensureDeviceId(kind), {
+          blind: !allowsPull(kind),
+        });
         recordFlow({ ...flowOf(kind, wantProgress), direction: 'push', bookTitle: book.title });
         // Fork: publish this copy's pointer so paired copies can find it. Its
         // failure must not count as a failed progress push.
@@ -648,6 +664,9 @@ export const useFileSync = (bookKey: string) => {
       }
     }
 
+    if (working.location !== config.location) {
+      notReadingUntilRef.current = Date.now() + REMOTE_MOVE_QUIET_MS;
+    }
     setConfig(bookKey, working);
     // Parity with the native cloud sync (and KOSync): a merged remote position
     // has to move the LIVE view, not just the stored config. Writing the config
@@ -736,6 +755,27 @@ export const useFileSync = (bookKey: string) => {
       await Promise.all([syncRefs.current.pushBookCoverNow(), syncRefs.current.pushBookFileNow()]);
     })();
   }, [isReady, progress?.location]);
+
+  // Fork: stamp the position clock on a real page turn only. The first location
+  // after opening restores the saved place, the view then settles, and applying
+  // a pulled position moves it again; none of those is reading. Stamping them
+  // (through `updatedAt`) let a book opened but not read overwrite the position
+  // another device had reached.
+  useEffect(() => {
+    const location = progress?.location;
+    if (!location) return;
+    const previous = previousLocationRef.current;
+    previousLocationRef.current = location;
+    if (previous === undefined) {
+      notReadingUntilRef.current = Math.max(
+        notReadingUntilRef.current,
+        Date.now() + OPEN_SETTLE_MS,
+      );
+      return;
+    }
+    if (previous === location || Date.now() < notReadingUntilRef.current) return;
+    setConfig(bookKey, { progressUpdatedAt: Date.now() });
+  }, [progress?.location, bookKey, setConfig]);
 
   // Auto-push on progress changes (debounced; the dirty check short-circuits).
   useEffect(() => {

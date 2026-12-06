@@ -144,6 +144,80 @@ describe('mergeBookConfig (LWW scalars + CRDT notes)', () => {
   });
 });
 
+/**
+ * Fork: position is ordered by `progressUpdatedAt` (the last real page turn),
+ * not `updatedAt`, which opening a book, a settings change and a merge all move.
+ * A book opened for the first time on a new install has a fresh `updatedAt`
+ * and has been read nowhere, so it must not beat a position another device
+ * reached earlier.
+ */
+describe('mergeBookConfig position clock', () => {
+  const remotePosition = envelope({
+    config: { updatedAt: 100, progress: [52, 100], location: 'far' },
+  });
+
+  test('a book opened but not read takes the remote position', () => {
+    const local: BookConfig = {
+      updatedAt: 9999, // stamped on open
+      progress: [1, 100],
+      location: 'start',
+      booknotes: [],
+    };
+    const { config } = mergeBookConfig(local, remotePosition);
+    expect(config.location).toBe('far');
+    expect(config.progress).toEqual([52, 100]);
+    expect(config.progressUpdatedAt).toBe(100);
+  });
+
+  test('a page turned after the remote write keeps the local position', () => {
+    const local: BookConfig = {
+      updatedAt: 5000,
+      progressUpdatedAt: 200,
+      progress: [60, 100],
+      location: 'mine',
+      booknotes: [],
+    };
+    const { config } = mergeBookConfig(local, remotePosition);
+    expect(config.location).toBe('mine');
+    expect(config.progressUpdatedAt).toBe(200);
+  });
+
+  test('a remote write after the last local page turn wins however fresh updatedAt is', () => {
+    const local: BookConfig = {
+      updatedAt: 9999,
+      progressUpdatedAt: 50,
+      progress: [10, 100],
+      location: 'old',
+      booknotes: [],
+    };
+    const { config } = mergeBookConfig(local, remotePosition);
+    expect(config.location).toBe('far');
+  });
+
+  test('a position from before the position clock existed stays when it is further along', () => {
+    const local: BookConfig = {
+      updatedAt: 9999,
+      progress: [80, 100],
+      location: 'further',
+      booknotes: [],
+    };
+    const { config } = mergeBookConfig(local, remotePosition);
+    expect(config.location).toBe('further');
+  });
+
+  test('notes still union when the local position wins', () => {
+    const local: BookConfig = {
+      updatedAt: 5000,
+      progressUpdatedAt: 200,
+      progress: [60, 100],
+      location: 'mine',
+      booknotes: [note('l', 1)],
+    };
+    const { notes } = mergeBookConfig(local, { ...remotePosition, booknotes: [note('r', 1)] });
+    expect(notes.map((n) => n.id).sort()).toEqual(['l', 'r']);
+  });
+});
+
 describe('mergeBookConfig read-aloud packs', () => {
   test('unions both sides even when the remote config is older', () => {
     // Recording audio never bumps updatedAt (it must not move progress), so

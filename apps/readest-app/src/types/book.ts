@@ -765,6 +765,15 @@ export interface BookConfig {
   lastPushedAtNotes?: number;
   foliateImportedAt?: number;
 
+  /**
+   * Fork: when the user last turned a page on this device, or took a synced
+   * position. It is the clock for `progress`, `location` and `xpointer` in file
+   * sync. `updatedAt` can't order positions: opening a book, a settings change
+   * and a merge all move it, so a book opened but not read looked like the
+   * newest reading and overwrote the position another device had reached.
+   */
+  progressUpdatedAt?: number;
+
   updatedAt: number;
 }
 

@@ -46,6 +46,42 @@ export const mergeNotes = (local: BookNote[], remote: BookNote[]): BookNote[] =>
 };
 
 /**
+ * Fork: the clock of the position a remote config carries. On the wire
+ * `config.updatedAt` is the writer's position clock (see buildRemotePayload);
+ * KOReader and older builds write it the same way.
+ */
+export const remotePositionClock = (remote: RemoteBookConfig): number =>
+  remote.config.updatedAt ?? remote.updatedAt;
+
+const progressFraction = (progress: BookConfig['progress']): number | undefined =>
+  progress && progress[1] > 0 ? progress[0] / progress[1] : undefined;
+
+/**
+ * Fork: whether the remote position replaces the local one. Positions are
+ * ordered by `progressUpdatedAt`, the last real page turn, never by
+ * `updatedAt`: opening a book, a settings change and a merge all move that, so
+ * a book opened but not read looked newest and overwrote the position another
+ * device had reached.
+ *
+ * A book with no `progressUpdatedAt` has had no page turn since the position
+ * clock existed. It takes the remote position, except one that is further
+ * along than the remote's, which was read here before the clock existed and
+ * must not be moved back.
+ */
+export const remotePositionWins = (local: BookConfig, remote: RemoteBookConfig): boolean => {
+  if (local.progressUpdatedAt !== undefined) {
+    return remotePositionClock(remote) >= local.progressUpdatedAt;
+  }
+  const localFraction = progressFraction(local.progress);
+  const remoteFraction = progressFraction(remote.config.progress);
+  return !(
+    localFraction !== undefined &&
+    remoteFraction !== undefined &&
+    localFraction > remoteFraction
+  );
+};
+
+/**
  * Merge a remote config envelope into the local BookConfig.
  *
  * Scalars use a per-config `updatedAt` LWW (same as the native cloud sync
@@ -68,10 +104,16 @@ export const mergeBookConfig = (
   const filteredRemote = Object.fromEntries(
     Object.entries(remote.config).filter(([, v]) => v !== null && v !== undefined),
   ) as Partial<BookConfig>;
-  const merged: BookConfig =
-    remoteConfigUpdated >= localConfigUpdated
-      ? ({ ...local, ...filteredRemote } as BookConfig)
-      : ({ ...filteredRemote, ...local } as BookConfig);
+  const merged: BookConfig = remotePositionWins(local, remote)
+    ? ({
+        ...local,
+        ...filteredRemote,
+        // The remote's clock orders the position it carries; `updatedAt`
+        // stays this device's own touched clock.
+        progressUpdatedAt: remotePositionClock(remote),
+        updatedAt: Math.max(localConfigUpdated, remoteConfigUpdated),
+      } as BookConfig)
+    : ({ ...filteredRemote, ...local } as BookConfig);
   const notes = mergeNotes(local.booknotes ?? [], remote.booknotes ?? []);
   merged.booknotes = notes;
   // A union, whichever side won the scalars: recording audio never bumps

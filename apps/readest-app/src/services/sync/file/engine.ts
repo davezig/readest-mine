@@ -37,6 +37,9 @@ import {
   isRemoteBookMissingLocally,
   mergeBookConfig,
   mergeBookMetadata,
+  mergeNotes,
+  remotePositionClock,
+  remotePositionWins,
   resolvePublishedBook,
   shouldApplyRemoteBookMetadata,
 } from './merge';
@@ -362,10 +365,10 @@ export class FileSyncEngine {
       // with the same xpointer is a KOReader position this device already
       // took (the merge copied its stamp and xpointer here), so it isn't
       // converted again on every pull.
-      const remoteUpdated = r.config.updatedAt ?? r.updatedAt;
-      const localUpdated = config.updatedAt ?? 0;
-      const remoteWins = remoteUpdated >= localUpdated;
-      const alreadyTaken = remoteUpdated === localUpdated && r.config.xpointer === config.xpointer;
+      const remoteWins = remotePositionWins(config, r);
+      const alreadyTaken =
+        remotePositionClock(r) === config.progressUpdatedAt &&
+        r.config.xpointer === config.xpointer;
       ({ config, notes } = mergeBookConfig(config, r));
       if (remoteWins) remoteXPointer = alreadyTaken ? undefined : xpointerOnlyPosition(r);
     }
@@ -459,12 +462,46 @@ export class FileSyncEngine {
    * retry. Deciding *whether* to push is the caller's job; this is the dumb
    * mechanism.
    */
-  async pushBookConfig(book: Book, config: BookConfig, deviceId: string): Promise<void> {
+  async pushBookConfig(
+    book: Book,
+    config: BookConfig,
+    deviceId: string,
+    options: { blind?: boolean } = {},
+  ): Promise<void> {
     const dirPath = buildBookDirPath(this.provider.rootPath, book.hash);
     const path = buildBookConfigPath(this.provider.rootPath, book.hash);
     const dirs = [...ancestorsOf(`${dirPath}/.placeholder`), dirPath];
     await this.ensureDirs(dirs);
-    const body = JSON.stringify(buildRemotePayload(book, config, deviceId));
+    // Fork: never replace a position written after this device's last page
+    // turn. A book opened but not read carries a zero position clock, so
+    // without this check its page 0 overwrote the position another device had
+    // reached. Notes still union, and the remote file is left as it is when
+    // there is nothing of ours to add.
+    // `blind` is the send-only strategy, where this device is authoritative.
+    const remote = options.blind ? null : parseRemotePayload(await this.provider.readText(path));
+    const payload = buildRemotePayload(book, config, deviceId);
+    let body = JSON.stringify(payload);
+    if (remote && remotePositionClock(remote) > (config.progressUpdatedAt ?? 0)) {
+      console.info('file sync: kept the newer remote position', {
+        book: book.hash,
+        remoteClock: remotePositionClock(remote),
+        localClock: config.progressUpdatedAt ?? 0,
+        remoteDevice: remote.writerDeviceId,
+      });
+      const notes = mergeNotes(remote.booknotes ?? [], config.booknotes ?? []);
+      const known = new Set((remote.booknotes ?? []).map(noteStamp));
+      if (notes.length === known.size && notes.every((note) => known.has(noteStamp(note)))) {
+        return;
+      }
+      body = JSON.stringify({
+        ...payload,
+        config: remote.config,
+        booknotes: notes,
+        writerDeviceId: remote.writerDeviceId,
+        writerVersion: remote.writerVersion,
+        updatedAt: remote.updatedAt,
+      });
+    }
     try {
       await this.provider.writeText(path, body);
     } catch (e) {
@@ -1333,7 +1370,9 @@ export class FileSyncEngine {
                     console.warn('file sync: config pull-merge failed', book.hash, e);
                   }
                 }
-                await this.pushBookConfig(book, configToPush, options.deviceId);
+                await this.pushBookConfig(book, configToPush, options.deviceId, {
+                  blind: !canPull,
+                });
                 result.configsUploaded += 1;
                 syncedHashes.add(book.hash);
               }

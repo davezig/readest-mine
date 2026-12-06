@@ -22,7 +22,8 @@ const book = {
 // on the source config without fighting the BookConfig type — the point of
 // the test is that it never reaches the wire.
 const config = {
-  updatedAt: 42,
+  updatedAt: 9999,
+  progressUpdatedAt: 42,
   progress: [3, 10],
   location: 'loc',
   xpointer: 'xp',
@@ -41,6 +42,18 @@ describe('wire envelope (frozen)', () => {
     expect(p.config).toEqual({ progress: [3, 10], location: 'loc', xpointer: 'xp', updatedAt: 42 });
     // Device-local fields never travel.
     expect('viewSettings' in p.config).toBe(false);
+  });
+
+  // `config.updatedAt` on the wire is the position clock: KOReader and older
+  // Readest builds compare it to decide whose position is newer. Sending the
+  // touched clock (moved by opening a book) made an unread book look newest.
+  test('config.updatedAt on the wire is the position clock, not the touched clock', () => {
+    expect(buildRemotePayload(book, config, 'dev-1').config.updatedAt).toBe(42);
+  });
+
+  test('a book never read on this device sends a zero position clock', () => {
+    const { progressUpdatedAt: _omit, ...unread } = config;
+    expect(buildRemotePayload(book, unread as BookConfig, 'dev-1').config.updatedAt).toBe(0);
   });
 
   test('preserves a reserved Notebook record through the frozen wire envelope', () => {

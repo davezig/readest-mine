@@ -84,7 +84,11 @@ export const buildRemotePayload = (
     progress: config.progress,
     location: config.location,
     xpointer: config.xpointer,
-    updatedAt: config.updatedAt,
+    // Fork: the clock of the position fields above, i.e. the last page turn.
+    // KOReader and older builds compare this value to pick the newest
+    // position, and `config.updatedAt` also moves when a book is merely
+    // opened, so sending it let an unread book beat one that was being read.
+    updatedAt: config.progressUpdatedAt ?? 0,
   };
   const referencePageCount = config.viewSettings?.referencePageCount;
   return {
