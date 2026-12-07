@@ -1,6 +1,6 @@
 import clsx from 'clsx';
 import dayjs from 'dayjs';
-import React from 'react';
+import React, { useState } from 'react';
 import { MdCloudSync } from 'react-icons/md';
 import { v4 as uuidv4 } from 'uuid';
 import { useEnv } from '@/context/EnvContext';
@@ -9,6 +9,8 @@ import { useSettingsStore } from '@/store/settingsStore';
 import { useLibraryStore } from '@/store/libraryStore';
 import { useFileSyncStore } from '@/store/fileSyncStore';
 import { eventDispatcher } from '@/utils/event';
+import { getOSPlatform } from '@/utils/misc';
+import { defaultDeviceName } from '@/services/sync/file/conflict';
 import { formatSyncFailure } from '@/services/sync/file/syncResult';
 import { FileSyncEngine } from '@/services/sync/file/engine';
 import { syncFonts } from '@/services/sync/file/fonts';
@@ -86,8 +88,19 @@ const FileSyncForm: React.FC<FileSyncFormProps> = ({
   syncNowDisabled = false,
 }) => {
   const _ = useTranslation();
-  const { settings } = useSettingsStore();
+  const { settings, setSettings, saveSettings } = useSettingsStore();
   const { envConfig } = useEnv();
+  // Fork: the name other devices show when they ask which position to take.
+  const fallbackDeviceName = defaultDeviceName(getOSPlatform());
+  const [deviceName, setDeviceName] = useState(settings.deviceName || fallbackDeviceName);
+  const saveDeviceName = async () => {
+    const name = deviceName.trim();
+    if (!name) setDeviceName(settings.deviceName || fallbackDeviceName);
+    if (!name || name === (settings.deviceName || fallbackDeviceName)) return;
+    const next = { ...settings, deviceName: name };
+    setSettings(next);
+    await saveSettings(envConfig, next);
+  };
 
   const isSyncing = useFileSyncStore((s) => s.byKind[kind]?.isSyncing ?? false);
   const syncProgressLabel = useFileSyncStore((s) => s.byKind[kind]?.progressLabel ?? null);
@@ -232,6 +245,20 @@ const FileSyncForm: React.FC<FileSyncFormProps> = ({
             { value: 'send', label: _('Send only') },
             { value: 'receive', label: _('Receive only') },
           ]}
+        />
+      </SettingsRow>
+      <SettingsRow
+        label={_('Device Name')}
+        description={_('Shown on your other devices when they ask which position to sync to')}
+      >
+        <input
+          type='text'
+          aria-label={_('Device Name')}
+          className='input eink-bordered h-9 w-44 text-sm focus:outline-hidden'
+          spellCheck='false'
+          value={deviceName}
+          onChange={(e) => setDeviceName(e.target.value)}
+          onBlur={saveDeviceName}
         />
       </SettingsRow>
       <SettingsRow

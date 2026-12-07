@@ -5,6 +5,9 @@ import { useBookDataStore } from '@/store/bookDataStore';
 import { useReaderStore } from '@/store/readerStore';
 import { useBookProgress } from '@/store/readerProgressStore';
 import { FURTHEST_DWELL_MS, countsAsReading } from '@/services/sync/file/furthest';
+import { defaultDeviceName, needsSyncChoice } from '@/services/sync/file/conflict';
+import { progressFraction } from '@/services/sync/file/merge';
+import { getOSPlatform } from '@/utils/misc';
 import { useSettingsStore } from '@/store/settingsStore';
 import { useQuotaStats } from '@/hooks/useQuotaStats';
 import { useTranslation } from '@/hooks/useTranslation';
@@ -115,6 +118,26 @@ export const remoteProgressApplied = (
   mergedLocation: string | null | undefined,
 ): boolean => !!mergedLocation && mergedLocation !== localLocation;
 
+/** What the sync-choice dialog needs to know about a held remote position. */
+export interface SyncConflict {
+  /** The other device's name, when it sent one. */
+  deviceName?: string;
+  localFraction: number;
+  remoteFraction: number;
+  /** The furthest place read, when one is recorded. */
+  furthestFraction?: number;
+}
+
+export type SyncChoice = 'remote' | 'stay' | 'furthest';
+
+/** The remote position set aside while the reader decides. */
+interface HeldPosition {
+  location?: string;
+  progress?: BookConfig['progress'];
+  xpointer?: string;
+  clock: number;
+}
+
 const describeError = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
 // A book's config file carries its progress and notes together, so one sync
@@ -134,6 +157,10 @@ export const useFileSync = (bookKey: string) => {
   const saveConfig = useBookDataStore((s) => s.saveConfig);
   // Reactive: triggers the auto-push effect on page turns.
   const progress = useBookProgress(bookKey);
+  const deviceName = settings.deviceName?.trim() || defaultDeviceName(getOSPlatform());
+  /** Fork: a pulled position waiting on the reader's choice, and what it would change. */
+  const [syncConflict, setSyncConflict] = useState<SyncConflict | null>(null);
+  const heldPositionRef = useRef<HeldPosition | null>(null);
 
   const { userProfilePlan } = useQuotaStats();
   // Every enabled third-party backend syncs this book in parallel (#5062);
@@ -436,6 +463,7 @@ export const useFileSync = (bookKey: string) => {
       try {
         await engine.pushBookConfig(book, config, ensureDeviceId(kind), {
           blind: !allowsPull(kind),
+          deviceName,
         });
         recordFlow({ ...flowOf(kind, wantProgress), direction: 'push', bookTitle: book.title });
         // Fork: publish this copy's pointer so paired copies can find it. Its
@@ -477,6 +505,7 @@ export const useFileSync = (bookKey: string) => {
     sliceFor,
     pairingFor,
     ensureDeviceId,
+    deviceName,
     updateLastSyncedAt,
     handleSyncError,
   ]);
@@ -580,6 +609,7 @@ export const useFileSync = (bookKey: string) => {
     let applied = false;
     let mergedNotes: BookNote[] | undefined;
     let remoteXPointer: string | undefined;
+    let remoteDeviceName: string | undefined;
     const pulledKinds: FileSyncBackendKind[] = [];
 
     for (const { kind, engine } of engines) {
@@ -614,8 +644,9 @@ export const useFileSync = (bookKey: string) => {
             location: before.location,
             xpointer: before.xpointer,
           };
-        } else if (result.remoteXPointer) {
-          remoteXPointer = result.remoteXPointer;
+        } else {
+          if (result.remoteXPointer) remoteXPointer = result.remoteXPointer;
+          if (result.remoteDeviceName) remoteDeviceName = result.remoteDeviceName;
         }
         if (!wantNotes) {
           merged = { ...merged, booknotes: before.booknotes };
@@ -648,6 +679,42 @@ export const useFileSync = (bookKey: string) => {
       } else {
         working = { ...working, location: config.location, progress: config.progress };
         eventDispatcher.dispatch('hint', { bookKey, message: _('Sync failed') });
+      }
+    }
+
+    // Fork: a position that would surprise the reader is set aside and offered
+    // as a choice. One they already turned down (same remote clock) is held
+    // back silently; a newer one from the other device asks again.
+    let conflict: SyncConflict | null = null;
+    let held: HeldPosition | null = null;
+    if (remoteProgressApplied(config.location, working.location)) {
+      const localFraction = progressFraction(config.progress);
+      const remoteFraction = progressFraction(working.progress);
+      if (remoteFraction !== undefined && needsSyncChoice(localFraction, remoteFraction)) {
+        const clock = working.progressUpdatedAt ?? 0;
+        held = {
+          location: working.location,
+          progress: working.progress,
+          xpointer: working.xpointer,
+          clock,
+        };
+        working = {
+          ...working,
+          location: config.location,
+          progress: config.progress,
+          xpointer: config.xpointer,
+          progressUpdatedAt: config.progressUpdatedAt,
+        };
+        if (config.declinedRemoteClock !== clock) {
+          conflict = {
+            deviceName: remoteDeviceName,
+            localFraction: localFraction ?? 0,
+            remoteFraction,
+            furthestFraction: working.furthest?.fraction,
+          };
+        } else {
+          held = null;
+        }
       }
     }
 
@@ -702,6 +769,10 @@ export const useFileSync = (bookKey: string) => {
     }
     const latest = getConfig(bookKey);
     if (latest) await saveConfig(envConfig, bookKey, latest, settings);
+    if (conflict && held) {
+      heldPositionRef.current = held;
+      setSyncConflict(conflict);
+    }
     return true;
   }, [
     isReady,
@@ -723,6 +794,37 @@ export const useFileSync = (bookKey: string) => {
     handleSyncError,
     _,
   ]);
+
+  /** Fork: the reader's answer to the sync-choice dialog. */
+  const resolveSyncConflict = useCallback(
+    async (choice: SyncChoice) => {
+      const held = heldPositionRef.current;
+      heldPositionRef.current = null;
+      setSyncConflict(null);
+      if (!held) return;
+      if (choice === 'remote') {
+        notReadingUntilRef.current = Date.now() + REMOTE_MOVE_QUIET_MS;
+        setConfig(bookKey, {
+          location: held.location,
+          progress: held.progress,
+          xpointer: held.xpointer,
+          progressUpdatedAt: held.clock,
+        });
+        const view = getView(bookKey);
+        if (view && held.location) {
+          await view.goTo(held.location);
+          eventDispatcher.dispatch('hint', { bookKey, message: _('Reading Progress Synced') });
+        }
+      } else {
+        // Either way the reader answered for this remote position.
+        setConfig(bookKey, { declinedRemoteClock: held.clock });
+        if (choice === 'furthest') eventDispatcher.dispatch('go-to-furthest', { bookKey });
+      }
+      const latest = getConfig(bookKey);
+      if (latest) await saveConfig(envConfig, bookKey, latest, settings);
+    },
+    [bookKey, getView, getConfig, setConfig, saveConfig, envConfig, settings, _],
+  );
 
   // Stash the latest callbacks in a ref so the event-bridge effect doesn't
   // re-bind on every render (pattern from useKOSync).
@@ -954,7 +1056,7 @@ export const useFileSync = (bookKey: string) => {
     };
   }, [debouncedPush]);
 
-  return { pushNow, pullNow };
+  return { pushNow, pullNow, syncConflict, resolveSyncConflict };
 };
 
 export default useFileSync;

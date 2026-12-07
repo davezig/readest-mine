@@ -135,6 +135,7 @@ import AutoScrollControl from './AutoScrollControl';
 import AutoScrollSpeedOverlay from './AutoScrollSpeedOverlay';
 import Spinner from '@/components/Spinner';
 import KOSyncConflictResolver from './KOSyncResolver';
+import SyncChoiceDialog from './SyncChoiceDialog';
 import ImageViewer from './ImageViewer';
 import ImageContextMenu from './ImageContextMenu';
 import TableViewer from './TableViewer';
@@ -170,19 +171,24 @@ const PositionFollowers: React.FC<{
     useKOSync(bookKey, bookOrbitProgressProvider),
     useKOSync(bookKey, grimmoryProgressProvider),
   ];
-  useFileSync(bookKey);
+  const { syncConflict, resolveSyncConflict } = useFileSync(bookKey);
   useTextTranslation(bookKey, viewRef.current);
 
-  return syncs.map((sync, i) =>
-    sync.syncState === 'conflict' && sync.conflictDetails ? (
-      <KOSyncConflictResolver
-        key={i}
-        details={sync.conflictDetails}
-        onResolveWithLocal={sync.resolveWithLocal}
-        onResolveWithRemote={sync.resolveWithRemote}
-        onClose={sync.resolveWithLocal}
-      />
-    ) : null,
+  return (
+    <>
+      {syncs.map((sync, i) =>
+        sync.syncState === 'conflict' && sync.conflictDetails ? (
+          <KOSyncConflictResolver
+            key={i}
+            details={sync.conflictDetails}
+            onResolveWithLocal={sync.resolveWithLocal}
+            onResolveWithRemote={sync.resolveWithRemote}
+            onClose={sync.resolveWithLocal}
+          />
+        ) : null,
+      )}
+      <SyncChoiceDialog conflict={syncConflict} onChoose={resolveSyncConflict} />
+    </>
   );
 };
 

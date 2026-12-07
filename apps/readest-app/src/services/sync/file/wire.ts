@@ -47,6 +47,11 @@ export interface RemoteBookConfig {
    */
   ttsPacks?: TTSPacks;
   writerDeviceId: string;
+  /**
+   * Fork: the writer's human name ("Boox", "Readest (Android)"), shown when
+   * another device asks which position to take. Optional + additive.
+   */
+  writerDeviceName?: string;
   writerVersion: 'readest-webdav-1';
   /** When the writer last touched the row (client wall clock, millis). */
   updatedAt: number;
@@ -79,6 +84,7 @@ export const buildRemotePayload = (
   book: Book,
   config: BookConfig,
   deviceId: string,
+  deviceName?: string,
 ): RemoteBookConfig => {
   const trimmed: Partial<BookConfig> = {
     progress: config.progress,
@@ -103,6 +109,7 @@ export const buildRemotePayload = (
     ...(referencePageCount ? { referencePageCount } : {}),
     ...(config.ttsPacks ? { ttsPacks: config.ttsPacks } : {}),
     writerDeviceId: deviceId,
+    ...(deviceName?.trim() ? { writerDeviceName: deviceName.trim() } : {}),
     writerVersion: 'readest-webdav-1',
     updatedAt: Date.now(),
   };

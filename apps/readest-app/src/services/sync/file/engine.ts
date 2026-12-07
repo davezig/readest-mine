@@ -86,6 +86,8 @@ export interface PullResult {
   mergedNotes?: BookNote[];
   /** The remote's writerDeviceId, useful for diagnostics. */
   remoteDeviceId?: string;
+  /** Fork: the name of the device whose position won the merge, when it sent one. */
+  remoteDeviceName?: string;
   /**
    * Fork: set when the newest position came from KOReader, which writes only
    * an xpointer. `mergedConfig.location` is then still this device's old CFI;
@@ -362,6 +364,7 @@ export class FileSyncEngine {
     let config = localConfig;
     let notes: BookNote[] = localConfig.booknotes ?? [];
     let remoteXPointer: string | undefined;
+    let remoteDeviceName: string | undefined;
     for (const r of remote ? [remote, ...paired] : paired) {
       // Same tie rule as mergeBookConfig: the remote's scalars win at >=. A tie
       // with the same xpointer is a KOReader position this device already
@@ -372,7 +375,10 @@ export class FileSyncEngine {
         remotePositionClock(r) === config.progressUpdatedAt &&
         r.config.xpointer === config.xpointer;
       ({ config, notes } = mergeBookConfig(config, r));
-      if (remoteWins) remoteXPointer = alreadyTaken ? undefined : xpointerOnlyPosition(r);
+      if (remoteWins) {
+        remoteXPointer = alreadyTaken ? undefined : xpointerOnlyPosition(r);
+        remoteDeviceName = r.writerDeviceName;
+      }
     }
     return {
       applied: true,
@@ -380,6 +386,7 @@ export class FileSyncEngine {
       mergedConfig: config,
       mergedNotes: notes,
       remoteDeviceId: remote?.writerDeviceId ?? paired[0]?.writerDeviceId,
+      ...(remoteDeviceName ? { remoteDeviceName } : {}),
       ...(remoteXPointer ? { remoteXPointer } : {}),
     };
   }
@@ -468,7 +475,7 @@ export class FileSyncEngine {
     book: Book,
     config: BookConfig,
     deviceId: string,
-    options: { blind?: boolean } = {},
+    options: { blind?: boolean; deviceName?: string } = {},
   ): Promise<void> {
     const dirPath = buildBookDirPath(this.provider.rootPath, book.hash);
     const path = buildBookConfigPath(this.provider.rootPath, book.hash);
@@ -481,7 +488,7 @@ export class FileSyncEngine {
     // there is nothing of ours to add.
     // `blind` is the send-only strategy, where this device is authoritative.
     const remote = options.blind ? null : parseRemotePayload(await this.provider.readText(path));
-    const payload = buildRemotePayload(book, config, deviceId);
+    const payload = buildRemotePayload(book, config, deviceId, options.deviceName);
     // The furthest place read is never taken back: it merges by the larger
     // fraction against whatever the remote holds, whichever position wins.
     const remoteFurthest = normalizeFurthest(remote?.config.furthest);
@@ -504,6 +511,7 @@ export class FileSyncEngine {
         config: { ...remote.config, ...(furthest ? { furthest } : {}) },
         booknotes: notes,
         writerDeviceId: remote.writerDeviceId,
+        ...(remote.writerDeviceName ? { writerDeviceName: remote.writerDeviceName } : {}),
         writerVersion: remote.writerVersion,
         updatedAt: remote.updatedAt,
       });

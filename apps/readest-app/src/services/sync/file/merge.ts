@@ -54,7 +54,7 @@ export const mergeNotes = (local: BookNote[], remote: BookNote[]): BookNote[] =>
 export const remotePositionClock = (remote: RemoteBookConfig): number =>
   remote.config.updatedAt ?? remote.updatedAt;
 
-const progressFraction = (progress: BookConfig['progress']): number | undefined =>
+export const progressFraction = (progress: BookConfig['progress']): number | undefined =>
   progress && progress[1] > 0 ? progress[0] / progress[1] : undefined;
 
 /**

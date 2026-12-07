@@ -59,6 +59,12 @@ describe('wire envelope (frozen)', () => {
     expect('furthest' in buildRemotePayload(book, config, 'dev-1').config).toBe(false);
   });
 
+  test('buildRemotePayload carries the device name, and omits a blank one', () => {
+    expect(buildRemotePayload(book, config, 'dev-1', 'Reader').writerDeviceName).toBe('Reader');
+    expect('writerDeviceName' in buildRemotePayload(book, config, 'dev-1', ' ')).toBe(false);
+    expect('writerDeviceName' in buildRemotePayload(book, config, 'dev-1')).toBe(false);
+  });
+
   test('a book never read on this device sends a zero position clock', () => {
     const { progressUpdatedAt: _omit, ...unread } = config;
     expect(buildRemotePayload(book, unread as BookConfig, 'dev-1').config.updatedAt).toBe(0);

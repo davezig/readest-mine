@@ -684,3 +684,143 @@ describe('useFileSync furthest position', () => {
     expect(reset.epoch).toBeGreaterThan(0);
   });
 });
+
+/**
+ * Fork: a pulled position that would surprise the reader (a move backward, a
+ * long jump, a book still at its start while another device is far ahead) is
+ * held and offered as a choice, instead of silently moving them.
+ */
+describe('useFileSync sync conflict', () => {
+  const goTo = vi.fn(async (_cfi: string) => undefined);
+  const near: BookConfig = {
+    updatedAt: 1,
+    location: 'near',
+    progress: [10, 100],
+    progressUpdatedAt: 100,
+    booknotes: [],
+  };
+  const pulled = (
+    over: Partial<BookConfig> = {},
+    remoteDeviceName: string | undefined = 'Kindle',
+  ) =>
+    ({
+      applied: true,
+      mergedConfig: {
+        ...near,
+        updatedAt: 2,
+        location: 'far',
+        progress: [80, 100],
+        progressUpdatedAt: 700,
+        ...over,
+      },
+      remoteDeviceName,
+    }) as never;
+  const flush = () =>
+    act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+  beforeEach(() => {
+    goTo.mockClear();
+    routing.backends = ['webdav'];
+    bookDataState.config = { ...near };
+    viewState.view = { goTo };
+  });
+
+  test('a long jump is held and offered with the other device name', async () => {
+    pullBookConfig.mockResolvedValueOnce(pulled());
+    const { result } = renderHook(() => useFileSync('h1-view1'));
+    await waitFor(() => expect(result.current.syncConflict).not.toBeNull());
+    expect(result.current.syncConflict).toMatchObject({
+      deviceName: 'Kindle',
+      localFraction: 0.1,
+      remoteFraction: 0.8,
+    });
+    expect(bookDataState.config.location).toBe('near');
+    expect(goTo).not.toHaveBeenCalled();
+  });
+
+  test('a small step forward is applied without asking', async () => {
+    pullBookConfig.mockResolvedValueOnce(pulled({ progress: [12, 100] }));
+    const { result } = renderHook(() => useFileSync('h1-view1'));
+    await waitFor(() => expect(goTo).toHaveBeenCalledWith('far'));
+    expect(result.current.syncConflict).toBeNull();
+  });
+
+  test('a move backward is held', async () => {
+    bookDataState.config = { ...near, progress: [60, 100] };
+    pullBookConfig.mockResolvedValueOnce(pulled({ progress: [20, 100] }));
+    const { result } = renderHook(() => useFileSync('h1-view1'));
+    await waitFor(() => expect(result.current.syncConflict).not.toBeNull());
+    expect(goTo).not.toHaveBeenCalled();
+  });
+
+  test('a remote that sent no fraction is applied as before', async () => {
+    pullBookConfig.mockResolvedValueOnce(pulled({ progress: undefined }));
+    const { result } = renderHook(() => useFileSync('h1-view1'));
+    await waitFor(() => expect(goTo).toHaveBeenCalledWith('far'));
+    expect(result.current.syncConflict).toBeNull();
+  });
+
+  test('choosing the other device moves the reader there', async () => {
+    pullBookConfig.mockResolvedValueOnce(pulled());
+    const { result } = renderHook(() => useFileSync('h1-view1'));
+    await waitFor(() => expect(result.current.syncConflict).not.toBeNull());
+    await act(async () => {
+      await result.current.resolveSyncConflict('remote');
+    });
+    expect(goTo).toHaveBeenCalledWith('far');
+    expect(bookDataState.config).toMatchObject({ location: 'far', progressUpdatedAt: 700 });
+    expect(result.current.syncConflict).toBeNull();
+  });
+
+  test('staying put is remembered for that remote position only', async () => {
+    pullBookConfig.mockResolvedValue(pulled());
+    const { result } = renderHook(() => useFileSync('h1-view1'));
+    await waitFor(() => expect(result.current.syncConflict).not.toBeNull());
+    await act(async () => {
+      await result.current.resolveSyncConflict('stay');
+    });
+    expect(result.current.syncConflict).toBeNull();
+    expect(bookDataState.config.declinedRemoteClock).toBe(700);
+
+    // The same remote position comes round again: no dialog, no move.
+    await act(async () => {
+      await result.current.pullNow();
+    });
+    await flush();
+    expect(result.current.syncConflict).toBeNull();
+    expect(goTo).not.toHaveBeenCalled();
+    expect(bookDataState.config.location).toBe('near');
+
+    // A newer position from the other device asks again.
+    pullBookConfig.mockResolvedValue(pulled({ progressUpdatedAt: 900 }));
+    await act(async () => {
+      await result.current.pullNow();
+    });
+    expect(result.current.syncConflict).not.toBeNull();
+  });
+
+  test('choosing the furthest page read goes there and counts as an answer', async () => {
+    const furthest = { epoch: 0, fraction: 0.95, reachedAt: 5, location: 'furthest-loc' };
+    pullBookConfig.mockResolvedValueOnce(pulled({ furthest }));
+    const received: unknown[] = [];
+    const listener = (e: CustomEvent) => {
+      received.push(e.detail);
+    };
+    eventDispatcher.on('go-to-furthest', listener);
+    try {
+      const { result } = renderHook(() => useFileSync('h1-view1'));
+      await waitFor(() => expect(result.current.syncConflict).not.toBeNull());
+      expect(result.current.syncConflict?.furthestFraction).toBe(0.95);
+      await act(async () => {
+        await result.current.resolveSyncConflict('furthest');
+      });
+      expect(received).toEqual([{ bookKey: 'h1-view1' }]);
+      expect(bookDataState.config.declinedRemoteClock).toBe(700);
+      expect(result.current.syncConflict).toBeNull();
+    } finally {
+      eventDispatcher.off('go-to-furthest', listener);
+    }
+  });
+});

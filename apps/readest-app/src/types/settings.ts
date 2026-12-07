@@ -703,6 +703,8 @@ export interface SystemSettings {
    * distinct identifier semantics and rotation policies.
    */
   replicaDeviceId?: string;
+  /** Fork: this device's name in the synced files; the platform default when unset. */
+  deviceName?: string;
   /**
    * iOS only: copy of the device-bound keychain anchor. When it differs from
    * the keychain, settings.json came from another device and the sync device

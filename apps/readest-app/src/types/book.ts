@@ -780,6 +780,12 @@ export interface BookConfig {
    * can't take it back. See services/sync/file/furthest.ts.
    */
   furthest?: FurthestPosition;
+  /**
+   * Fork: the position clock of a remote position the reader chose to stay
+   * away from ("Stay here"). That same position is not offered again; a newer
+   * one is. Device-local: it never goes on the wire.
+   */
+  declinedRemoteClock?: number;
 
   updatedAt: number;
 }
