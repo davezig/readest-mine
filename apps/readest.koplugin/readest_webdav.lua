@@ -236,6 +236,7 @@ function WebDav:pullConfig(book_hash, meta_hash, fingerprint)
         updatedAt = configClock(newest),
         writerVersion = newest.writerVersion,
         furthest = furthest,
+        deviceName = newest.writerDeviceName,
     }
 end
 
@@ -267,6 +268,7 @@ function WebDav:pushConfig(book_hash, meta_hash, config, device_id)
         furthest = furthest,
     }
     payload.writerDeviceId = device_id
+    payload.writerDeviceName = config.deviceName
     payload.writerVersion = WebDav.WRITER_VERSION
     payload.updatedAt = os.time() * 1000
     self:put(path, json.encode(payload), { "books", book_hash })

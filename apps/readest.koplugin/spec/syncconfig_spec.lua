@@ -463,6 +463,16 @@ describe("SyncConfig position clock (WebDAV)", function()
         ui._values.readest_sync.progress_clock = 5000
         assert.are.equal(os.time() * 1000, push({}).updatedAt)
     end)
+    it("sends this device's name in WebDAV mode, the one the reader set or a default", function()
+        assert.are.equal("KOReader", push({ uses_position_clock = true }).deviceName)
+        local sent
+        SyncConfig:push(ui, { webdav_device_name = "Bedroom" }, {
+            uses_position_clock = true,
+            pushChanges = function(_, payload, cb) sent = payload.configs[1]; cb(true, {}) end,
+        }, false, 0)
+        assert.are.equal("Bedroom", sent.deviceName)
+        assert.is_nil(push({}).deviceName)
+    end)
     it("sends the furthest place read with the position, and only in WebDAV mode", function()
         local furthest = { epoch = 0, fraction = 0.6, reachedAt = 1, xpointer = "/body/f" }
         ui._values.readest_sync.furthest = furthest
@@ -497,5 +507,136 @@ describe("SyncConfig position clock (WebDAV)", function()
     it("marks the view as moving by a pulled position, so that move is not a page turn", function()
         assert.is_true(SyncConfig:applyBookConfig(ui, { progress = "[ 80, 100 ]" }, false))
         assert.is_true(SyncConfig.quiet_until >= os.time())
+    end)
+end)
+
+-- Fork: a pulled position that would surprise the reader is offered as a
+-- choice. A small step forward still applies quietly.
+describe("SyncConfig pull choice (WebDAV)", function()
+    local stubs = require("spec.koreader_stubs")
+    -- Other specs register their own ui/event and ffi/util stubs, and a module
+    -- keeps the ones it was first loaded with. Load a fresh copy against stubs
+    -- that keep event arguments and fill in %1, %2, ... like KOReader.
+    local Fresh, saved = nil, {}
+    local names = { "ui/event", "ffi/util", "readest_syncconfig" }
+    setup(function()
+        for _, name in ipairs(names) do saved[name] = package.loaded[name] end
+        package.loaded["ui/event"] = {
+            new = function(_, name, ...) return { name = name, args = { ... } } end,
+        }
+        package.loaded["ffi/util"] = {
+            template = function(str, ...)
+                local args = { ... }
+                return (str:gsub("%%(%d+)", function(n)
+                    local value = args[tonumber(n)]
+                    return value ~= nil and tostring(value) or nil
+                end))
+            end,
+        }
+        package.loaded["readest_syncconfig"] = nil
+        Fresh = require("readest_syncconfig")
+    end)
+    teardown(function()
+        for _, name in ipairs(names) do package.loaded[name] = saved[name] end
+    end)
+    local ui, events, client, actions, went_to_furthest
+    local function pulled(progress, over)
+        local config = { progress = progress, updatedAt = 700, deviceName = "Phone" }
+        for k, v in pairs(over or {}) do config[k] = v end
+        return config
+    end
+    local function pull(config, interactive)
+        client = { uses_position_clock = true, pullChanges = function(_, _, cb)
+            cb(true, { configs = { config } })
+        end }
+        Fresh:pull(ui, {}, client, "book", "meta", interactive or false, actions)
+    end
+    local function dialog() return stubs.UIManager._shown[#stubs.UIManager._shown] end
+    local function button(prefix)
+        for _, row in ipairs(dialog().buttons or {}) do
+            for _, b in ipairs(row) do
+                if b.text:sub(1, #prefix) == prefix then return b end
+            end
+        end
+    end
+    before_each(function()
+        stubs.reset()
+        Fresh.quiet_until = nil
+        ui = fakeUI({ checksum = "book", readest_sync = { meta_hash_v1 = "meta" } })
+        events, went_to_furthest = {}, false
+        ui.document = { info = { has_pages = true }, getPageCount = function() return 100 end }
+        ui.getCurrentPage = function() return 50 end
+        ui.link = { addCurrentLocationToStack = function() end }
+        ui.handleEvent = function(_, event) events[#events + 1] = event end
+        actions = { goToFurthest = function() went_to_furthest = true end }
+    end)
+
+    it("applies a small step forward without asking", function()
+        pull(pulled("[ 52, 100 ]"))
+        assert.are.equal("GotoPage", events[1].name)
+        assert.is_nil(button("Stay here"))
+    end)
+    it("holds a long jump and shows the choice with the device name and both places", function()
+        pull(pulled("[ 80, 100 ]"))
+        assert.are.equal(0, #events)
+        assert.truthy(dialog().title:find("50%%"))
+        assert.truthy(dialog().title:find("80%%"))
+        assert.truthy(dialog().title:find("Phone"))
+        assert.truthy(button("Sync to Phone"))
+        assert.truthy(button("Stay here"))
+    end)
+    it("holds a move backward", function()
+        pull(pulled("[ 20, 100 ]"))
+        assert.are.equal(0, #events)
+        assert.truthy(button("Stay here"))
+    end)
+    it("moves the reader when they choose the other device", function()
+        pull(pulled("[ 80, 100 ]"))
+        button("Sync to Phone").callback()
+        assert.are.equal("GotoPage", events[1].name)
+        assert.are.equal(80, events[1].args[1])
+    end)
+    it("remembers staying for that remote position only", function()
+        pull(pulled("[ 80, 100 ]"))
+        button("Stay here").callback()
+        assert.are.equal(700, ui._values.readest_sync.declined_remote_clock)
+        stubs.UIManager._shown = {}
+        pull(pulled("[ 80, 100 ]"))
+        assert.are.equal(0, #stubs.UIManager._shown)
+        assert.are.equal(0, #events)
+        pull(pulled("[ 80, 100 ]", { updatedAt = 900 }))
+        assert.truthy(button("Stay here"))
+    end)
+    it("goes to the furthest page read on request, and counts that as an answer", function()
+        ui._values.readest_sync.furthest = { epoch = 0, fraction = 0.95, reachedAt = 1 }
+        pull(pulled("[ 80, 100 ]"))
+        button("Go to furthest page read").callback()
+        assert.is_true(went_to_furthest)
+        assert.are.equal(700, ui._values.readest_sync.declined_remote_clock)
+    end)
+    it("leaves out the furthest choice when none is recorded", function()
+        pull(pulled("[ 80, 100 ]"))
+        assert.is_nil(button("Go to furthest page read"))
+    end)
+    it("treats closing the choice as staying", function()
+        pull(pulled("[ 80, 100 ]"))
+        dialog().tap_close_callback()
+        assert.are.equal(700, ui._values.readest_sync.declined_remote_clock)
+    end)
+    it("does not interrupt a reader who turned the page while the pull ran", function()
+        client = { uses_position_clock = true, pullChanges = function(_, _, cb)
+            ui.getCurrentPage = function() return 51 end
+            cb(true, { configs = { pulled("[ 80, 100 ]") } })
+        end }
+        Fresh:pull(ui, {}, client, "book", "meta", false, actions)
+        assert.are.equal(0, #events)
+        assert.is_nil(dialog() and dialog().buttons)
+    end)
+    it("keeps Readest Cloud behaviour unchanged", function()
+        client = { pullChanges = function(_, _, cb)
+            cb(true, { configs = { pulled("[ 80, 100 ]") } })
+        end }
+        Fresh:pull(ui, {}, client, "book", "meta", true, actions)
+        assert.are.equal(80, events[1].args[1])
     end)
 end)

@@ -186,6 +186,9 @@ end
 package.preload["ui/widget/confirmbox"] = function()
     return { new = function(self, o) return setmetatable(o or {}, { __index = self }) end }
 end
+package.preload["ui/widget/buttondialog"] = function()
+    return { new = function(_, o) return o or {} end }
+end
 package.preload["ui/widget/keyvaluepage"] = function()
     return { new = function(_, o) return o or {} end }
 end
@@ -213,7 +216,16 @@ package.preload["ffi/sha2"] = function()
     }
 end
 package.preload["ffi/util"] = function()
-    return { template = function(s) return s end }
+    return {
+        -- KOReader's template: %1, %2, ... take the arguments in order.
+        template = function(s, ...)
+            local args = { ... }
+            return (s:gsub("%%(%d+)", function(n)
+                local value = args[tonumber(n)]
+                return value ~= nil and tostring(value) or nil
+            end))
+        end,
+    }
 end
 -- KOReader bundles its own lfs build; specs run against the host's
 -- luafilesystem, which speaks the same API surface we use (attributes).

@@ -20,6 +20,7 @@ local SyncError = require("readest_syncerror")
 local CloudGuard = require("readest_cloudguard")
 local Fingerprint = require("readest_epubfingerprint")
 local Furthest = require("readest_furthest")
+local SyncChoice = require("readest_syncchoice")
 local WebDavClient = require("readest_webdavclient")
 
 local ReadestSync = WidgetContainer:new{
@@ -224,6 +225,42 @@ function ReadestSync:editWebDavServer(touchmenu_instance)
     dialog:onShowKeyboard()
 end
 
+-- Fork: this device's name in the synced files, shown on the other devices
+-- when they ask which position to take. The model unless the reader renames it.
+function ReadestSync:deviceName()
+    local has_device, Device = pcall(require, "device")
+    return SyncChoice.device_name(self.settings, has_device and Device.model or nil)
+end
+
+function ReadestSync:setDeviceName(name)
+    name = SyncChoice.label(name, nil)
+    self.settings.webdav_device_name = name
+    self:saveSettings()
+end
+
+function ReadestSync:editDeviceName(touchmenu_instance)
+    local InputDialog = require("ui/widget/inputdialog")
+    local dialog
+    dialog = InputDialog:new{
+        title = _("Device name"),
+        input = self:deviceName(),
+        buttons = {{
+            { text = _("Cancel"), id = "close", callback = function() UIManager:close(dialog) end },
+            {
+                text = _("Save"),
+                is_enter_default = true,
+                callback = function()
+                    self:setDeviceName(dialog:getInputText())
+                    UIManager:close(dialog)
+                    if touchmenu_instance then touchmenu_instance:updateItems() end
+                end,
+            },
+        }},
+    }
+    UIManager:show(dialog)
+    dialog:onShowKeyboard()
+end
+
 function ReadestSync:testWebDav()
     if (self.settings.webdav_url or "") == "" then
         UIManager:show(InfoMessage:new{ text = _("Enter the WebDAV server first"), timeout = 3 })
@@ -257,6 +294,11 @@ function ReadestSync:webDavMenu()
                 end,
                 keep_menu_open = true,
                 callback = function(touchmenu_instance) self:editWebDavServer(touchmenu_instance) end,
+            },
+            {
+                text_func = function() return T(_("Device name: %1"), self:deviceName()) end,
+                keep_menu_open = true,
+                callback = function(touchmenu_instance) self:editDeviceName(touchmenu_instance) end,
             },
             {
                 text = _("Test connection"),
@@ -1247,7 +1289,9 @@ function ReadestSync:pullBookConfig(interactive)
     local client = self:progressClient(interactive)
     if not client then return end
 
-    SyncConfig:pull(self.ui, self.settings, client, book_hash, meta_hash, interactive)
+    SyncConfig:pull(self.ui, self.settings, client, book_hash, meta_hash, interactive, {
+        goToFurthest = function() self:goToFurthest() end,
+    })
 end
 
 -- ── Reading statistics sync ────────────────────────────────────────

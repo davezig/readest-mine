@@ -6,6 +6,8 @@ local util = require("util")
 local sha2 = require("ffi/sha2")
 local SyncError = require("readest_syncerror")
 local Furthest = require("readest_furthest")
+local SyncChoice = require("readest_syncchoice")
+local T = require("ffi/util").template
 local _ = require("readest_i18n")
 
 local SyncConfig = {}
@@ -277,6 +279,82 @@ function SyncConfig:takeFurthest(ui, pulled)
     ui.doc_settings:saveSetting("readest_sync", state)
 end
 
+local function percent(fraction)
+    return math.floor(fraction * 100 + 0.5)
+end
+
+-- Fork (WebDAV): a pulled position that would surprise the reader is offered
+-- as a choice instead of moving them. Returns true when it was held back,
+-- whether or not a dialog was shown.
+function SyncConfig:holdForChoice(ui, config, interactive, moved, actions)
+    local remote_fraction = SyncChoice.fraction_of(config.progress)
+    local total = ui.document:getPageCount()
+    local local_fraction = total and total > 0 and ui:getCurrentPage() / total or nil
+    if not (remote_fraction and SyncChoice.needs_choice(local_fraction, remote_fraction)) then
+        return false
+    end
+    local state = ui.doc_settings:readSetting("readest_sync") or {}
+    local clock = tonumber(config.updatedAt) or 0
+    -- Already turned down; only a newer position from the other device asks
+    -- again. An explicit pull always asks.
+    if not interactive and state.declined_remote_clock == clock then return true end
+    if not interactive and moved() then return true end
+    self:showChoice(ui, config, local_fraction or 0, remote_fraction, clock, actions)
+    return true
+end
+
+function SyncConfig:showChoice(ui, config, local_fraction, remote_fraction, clock, actions)
+    local ButtonDialog = require("ui/widget/buttondialog")
+    local document = ui.document
+    local doc_settings = ui.doc_settings
+    local device = SyncChoice.label(config.deviceName, _("another device"))
+    local dialog
+    local function answered()
+        UIManager:close(dialog)
+        local state = doc_settings:readSetting("readest_sync") or {}
+        state.declined_remote_clock = clock
+        doc_settings:saveSetting("readest_sync", state)
+    end
+    local buttons = {
+        {{
+            text = T(_("Sync to %1 position (%2%)"), device, percent(remote_fraction)),
+            callback = function()
+                UIManager:close(dialog)
+                if ui.document ~= document then return end
+                if not self:applyBookConfig(ui, config, true) then
+                    UIManager:show(InfoMessage:new{
+                        text = _("Saved reading position cannot be used with this copy of the book"),
+                        timeout = 2,
+                    })
+                end
+            end,
+        }},
+        {{
+            text = T(_("Stay here (%1%)"), percent(local_fraction)),
+            callback = answered,
+        }},
+    }
+    local furthest = Furthest.normalize((doc_settings:readSetting("readest_sync") or {}).furthest)
+    if furthest and actions and actions.goToFurthest then
+        buttons[#buttons + 1] = {{
+            text = T(_("Go to furthest page read (%1%)"), percent(furthest.fraction)),
+            callback = function()
+                answered()
+                if ui.document == document then actions.goToFurthest() end
+            end,
+        }}
+    end
+    dialog = ButtonDialog:new{
+        title = T(_("You're at %1%. Sync to %2% from %3?"),
+            percent(local_fraction), percent(remote_fraction), device),
+        title_align = "center",
+        buttons = buttons,
+        -- Tapping outside or backing out is an answer, so a stray tap never moves the reader.
+        tap_close_callback = answered,
+    }
+    UIManager:show(dialog)
+end
+
 function SyncConfig:showSyncedMessage()
     UIManager:show(InfoMessage:new{
         text = _("Progress has been synchronized."),
@@ -295,6 +373,10 @@ function SyncConfig:push(ui, settings, client, interactive, last_sync_timestamp,
     end
     local config = self:getCurrentBookConfig(ui, store, position_clock)
     if not config then return last_sync_timestamp end
+    if position_clock then
+        local has_device, Device = pcall(require, "device")
+        config.deviceName = SyncChoice.device_name(settings, has_device and Device.model or nil)
+    end
 
     if interactive then
         UIManager:show(InfoMessage:new{
@@ -350,7 +432,7 @@ function SyncConfig:push(ui, settings, client, interactive, last_sync_timestamp,
     return last_sync_timestamp
 end
 
-function SyncConfig:pull(ui, settings, client, book_hash, meta_hash, interactive)
+function SyncConfig:pull(ui, settings, client, book_hash, meta_hash, interactive, actions)
     local document = ui.document
     -- ReaderRolling keeps its logical XPointer during rerendering. Page
     -- numbers change with the layout and cannot detect EPUB navigation.
@@ -404,6 +486,9 @@ function SyncConfig:pull(ui, settings, client, book_hash, meta_hash, interactive
                 local config = data[1]
                 if config then
                     self:takeFurthest(ui, config.furthest)
+                    if client.uses_position_clock and self:holdForChoice(ui, config, interactive, moved, actions) then
+                        return
+                    end
                     if not interactive and moved() then return end
                     local applied = self:applyBookConfig(ui, config, interactive)
                     if interactive then

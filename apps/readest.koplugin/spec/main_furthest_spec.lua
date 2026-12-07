@@ -140,6 +140,23 @@ describe("ReadestSync furthest page read (WebDAV)", function()
         end)
     end)
 
+    describe("device name", function()
+        before_each(function()
+            G_reader_settings = { saveSetting = function() end }
+        end)
+        it("is the model unless the reader renames it", function()
+            assert.are.equal(require("device").model or "KOReader", plugin:deviceName())
+            plugin:setDeviceName("  Bedroom  ")
+            assert.are.equal("Bedroom", plugin.settings.webdav_device_name)
+            assert.are.equal("Bedroom", plugin:deviceName())
+        end)
+        it("goes back to the default when cleared", function()
+            plugin:setDeviceName("Bedroom")
+            plugin:setDeviceName("   ")
+            assert.is_nil(plugin.settings.webdav_device_name)
+        end)
+    end)
+
     describe("resetFurthest", function()
         it("makes the current place the furthest, beating a larger earlier one", function()
             state.furthest = { epoch = 0, fraction = 0.9, reachedAt = 1 }
