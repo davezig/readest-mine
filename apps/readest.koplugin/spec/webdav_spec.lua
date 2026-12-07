@@ -109,7 +109,36 @@ describe("WebDav paths", function()
     end)
 end)
 
+-- Fork: the furthest place read lives in config.furthest.
+local function withFurthest(body, furthest)
+    local payload = json.decode(body)
+    payload.config.furthest = furthest
+    return json.encode(payload)
+end
+
+local function furthestAt(fraction, over)
+    local record = { epoch = 0, fraction = fraction, reachedAt = 100, xpointer = "/body/f" .. fraction }
+    for k, v in pairs(over or {}) do record[k] = v end
+    return record
+end
+
 describe("WebDav:pullConfig", function()
+    it("returns the larger furthest place read of this copy and its paired copy", function()
+        local s = server()
+        s.put(configPath(STRIPPED), withFurthest(appConfig(STRIPPED, 100, "/body/a"), furthestAt(0.3)))
+        s.put(configPath(FULL), withFurthest(appConfig(FULL, 50, "/body/b"), furthestAt(0.7)))
+        s.put(pairPath(FULL), pointer(FULL, FP))
+        assert.are.equal(0.7, dav(s):pullConfig(STRIPPED, META, FP).furthest.fraction)
+    end)
+    it("returns the furthest place read even when a paired copy has the newer position", function()
+        local s = server()
+        s.put(configPath(STRIPPED), withFurthest(appConfig(STRIPPED, 100, "/body/a"), furthestAt(0.9)))
+        s.put(configPath(FULL), appConfig(FULL, 500, "/body/b"))
+        s.put(pairPath(FULL), pointer(FULL, FP))
+        local config = dav(s):pullConfig(STRIPPED, META, FP)
+        assert.are.equal("/body/b", config.xpointer)
+        assert.are.equal(0.9, config.furthest.fraction)
+    end)
     it("returns the book's own position", function()
         local s = server()
         s.put(configPath(STRIPPED), appConfig(STRIPPED, 100, "/body/DocFragment[3]/body/p[2]"))
@@ -208,6 +237,42 @@ describe("WebDav:pushConfig", function()
         local newer = appConfig(STRIPPED, 900, "/body/DocFragment[8]/body/p[1]")
         s.put(configPath(STRIPPED), newer)
         assert.are.equal("kept", dav(s):pushConfig(STRIPPED, META, config, "kindle"))
+        assert.are.equal(newer, s.files[configPath(STRIPPED)])
+    end)
+
+    it("writes the furthest place read with the position", function()
+        local s = server()
+        dav(s):pushConfig(STRIPPED, META, { progress = { 40, 900 }, xpointer = "/body/x", updatedAt = 500,
+            furthest = furthestAt(0.6) }, "kindle")
+        assert.are.equal(0.6, json.decode(s.files[configPath(STRIPPED)]).config.furthest.fraction)
+    end)
+
+    it("never replaces a larger furthest place read already there", function()
+        local s = server()
+        s.put(configPath(STRIPPED), withFurthest(appConfig(STRIPPED, 100, "/body/a"), furthestAt(0.8)))
+        dav(s):pushConfig(STRIPPED, META, { progress = { 40, 900 }, xpointer = "/body/x", updatedAt = 500,
+            furthest = furthestAt(0.3) }, "kindle")
+        assert.are.equal(0.8, json.decode(s.files[configPath(STRIPPED)]).config.furthest.fraction)
+    end)
+
+    it("writes a further place read even while it keeps a newer position", function()
+        local s = server()
+        s.put(configPath(STRIPPED), withFurthest(appConfig(STRIPPED, 900, "/body/new"), furthestAt(0.3)))
+        local outcome = dav(s):pushConfig(STRIPPED, META, { progress = { 40, 900 }, xpointer = "/body/x",
+            updatedAt = 500, furthest = furthestAt(0.8) }, "kindle")
+        assert.are.equal("kept", outcome)
+        local saved = json.decode(s.files[configPath(STRIPPED)])
+        assert.are.equal("/body/new", saved.config.xpointer)
+        assert.are.equal(900, saved.config.updatedAt)
+        assert.are.equal(0.8, saved.config.furthest.fraction)
+    end)
+
+    it("writes nothing when it keeps a newer position and the furthest has no news", function()
+        local s = server()
+        local newer = withFurthest(appConfig(STRIPPED, 900, "/body/new"), furthestAt(0.8))
+        s.put(configPath(STRIPPED), newer)
+        dav(s):pushConfig(STRIPPED, META, { progress = { 40, 900 }, xpointer = "/body/x", updatedAt = 500,
+            furthest = furthestAt(0.3) }, "kindle")
         assert.are.equal(newer, s.files[configPath(STRIPPED)])
     end)
 

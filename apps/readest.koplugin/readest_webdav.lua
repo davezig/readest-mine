@@ -13,6 +13,7 @@
 -- worker process so the reader never waits on the network.
 
 local json = require("json")
+local Furthest = require("readest_furthest")
 
 local WebDav = {}
 WebDav.__index = WebDav
@@ -223,11 +224,18 @@ function WebDav:pullConfig(book_hash, meta_hash, fingerprint)
         if not newest or configClock(payload) > configClock(newest) then newest = payload end
     end
     if not newest then return nil end
+    -- The furthest place read merges across every copy, whichever has the
+    -- newest position.
+    local furthest
+    for _, payload in ipairs(candidates) do
+        furthest = Furthest.merge(furthest, Furthest.normalize(payload.config.furthest))
+    end
     return {
         xpointer = newest.config.xpointer,
         progress = newest.config.progress,
         updatedAt = configClock(newest),
         writerVersion = newest.writerVersion,
+        furthest = furthest,
     }
 end
 
@@ -238,7 +246,14 @@ end
 function WebDav:pushConfig(book_hash, meta_hash, config, device_id)
     local path = self:configPath(book_hash)
     local payload = self:readConfig(book_hash)
+    local remote_furthest = payload and Furthest.normalize(payload.config.furthest)
+    local furthest = Furthest.merge(Furthest.normalize(config.furthest), remote_furthest)
     if payload and configClock(payload) > (tonumber(config.updatedAt) or 0) then
+        -- Keep the newer position, but a further place read still gets written.
+        if furthest and not Furthest.same(furthest, remote_furthest) then
+            payload.config.furthest = furthest
+            self:put(path, json.encode(payload), { "books", book_hash })
+        end
         return "kept"
     end
     payload = payload or { schemaVersion = 1, bookHash = book_hash }
@@ -249,6 +264,7 @@ function WebDav:pushConfig(book_hash, meta_hash, config, device_id)
         progress = config.progress,
         xpointer = config.xpointer,
         updatedAt = config.updatedAt,
+        furthest = furthest,
     }
     payload.writerDeviceId = device_id
     payload.writerVersion = WebDav.WRITER_VERSION

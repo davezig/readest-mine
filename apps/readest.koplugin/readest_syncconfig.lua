@@ -5,6 +5,7 @@ local logger = require("logger")
 local util = require("util")
 local sha2 = require("ffi/sha2")
 local SyncError = require("readest_syncerror")
+local Furthest = require("readest_furthest")
 local _ = require("readest_i18n")
 
 local SyncConfig = {}
@@ -192,6 +193,10 @@ function SyncConfig:getCurrentBookConfig(ui, store, position_clock)
     local current_page = ui:getCurrentPage()
     local page_count = ui.document:getPageCount()
     config.progress = {current_page, page_count}
+    -- Fork: the furthest place read travels with the position (WebDAV mode).
+    if position_clock then
+        config.furthest = (ui.doc_settings:readSetting("readest_sync") or {}).furthest
+    end
 
     if not ui.document.info.has_pages then
         config.xpointer = ui.rolling:getLastProgress()
@@ -259,6 +264,17 @@ function SyncConfig:applyBookConfig(ui, config, interactive)
         return cmp_result ~= nil
     end
     return has_pages and type(progress) == "string" and progress:match(progress_pattern) ~= nil
+end
+
+-- Fork: keep the further of this device's furthest place read and a pulled one.
+function SyncConfig:takeFurthest(ui, pulled)
+    pulled = Furthest.normalize(pulled)
+    if not (pulled and ui.doc_settings) then return end
+    local state = ui.doc_settings:readSetting("readest_sync") or {}
+    local merged = Furthest.merge(Furthest.normalize(state.furthest), pulled)
+    if Furthest.same(merged, state.furthest) then return end
+    state.furthest = merged
+    ui.doc_settings:saveSetting("readest_sync", state)
 end
 
 function SyncConfig:showSyncedMessage()
@@ -387,6 +403,7 @@ function SyncConfig:pull(ui, settings, client, book_hash, meta_hash, interactive
             if data and #data > 0 then
                 local config = data[1]
                 if config then
+                    self:takeFurthest(ui, config.furthest)
                     if not interactive and moved() then return end
                     local applied = self:applyBookConfig(ui, config, interactive)
                     if interactive then

@@ -178,7 +178,7 @@ package.preload["ui/uimanager"] = function() return M.UIManager end
 package.preload["util"] = function() return M.util end
 package.preload["library.librarywidget"] = function() return M.LibraryWidget end
 package.preload["ui/event"] = function()
-    return { new = function(_, name) return { name = name } end }
+    return { new = function(_, name, ...) return { name = name, args = { ... } } end }
 end
 package.preload["ui/widget/infomessage"] = function()
     return { new = function(_, o) return o or {} end }

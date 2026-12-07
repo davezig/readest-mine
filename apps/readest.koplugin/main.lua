@@ -1,4 +1,5 @@
 local Dispatcher = require("dispatcher")
+local Event = require("ui/event")
 local InfoMessage = require("ui/widget/infomessage")
 local KeyValuePage = require("ui/widget/keyvaluepage")
 local WidgetContainer = require("ui/widget/container/widgetcontainer")
@@ -18,6 +19,7 @@ local SyncError = require("readest_syncerror")
 -- replace this build with the official plugin.
 local CloudGuard = require("readest_cloudguard")
 local Fingerprint = require("readest_epubfingerprint")
+local Furthest = require("readest_furthest")
 local WebDavClient = require("readest_webdavclient")
 
 local ReadestSync = WidgetContainer:new{
@@ -328,10 +330,114 @@ function ReadestSync:notePageTurn()
     doc_settings:saveSetting("readest_sync", state)
 end
 
+-- How far through the book the reader is, 0..1, or nil when unknown.
+function ReadestSync:currentFraction()
+    local ui = self.ui
+    if not (ui and ui.document and ui.getCurrentPage and ui.document.getPageCount) then return nil end
+    local total = ui.document:getPageCount()
+    local page = ui:getCurrentPage()
+    if not (type(total) == "number" and total > 0 and type(page) == "number") then return nil end
+    return math.min(1, math.max(0, page / total))
+end
+
+function ReadestSync:readFurthest()
+    local doc_settings = self.ui and self.ui.doc_settings
+    local state = doc_settings and doc_settings:readSetting("readest_sync")
+    return Furthest.normalize(state and state.furthest)
+end
+
+-- Record the current place as the furthest read, under `epoch` (a reset raises it).
+function ReadestSync:writeFurthest(fraction, epoch)
+    local ui = self.ui
+    if not (ui and ui.document and ui.doc_settings) then return end
+    local record = {
+        epoch = epoch,
+        fraction = fraction,
+        progress = { ui:getCurrentPage(), ui.document:getPageCount() },
+        reachedAt = os.time() * 1000,
+    }
+    if not (ui.document.info and ui.document.info.has_pages) and ui.rolling then
+        record.xpointer = ui.rolling:getLastProgress()
+    end
+    local state = ui.doc_settings:readSetting("readest_sync") or {}
+    state.furthest = record
+    ui.doc_settings:saveSetting("readest_sync", state)
+    if self.settings.auto_sync and self:syncOn() then self:pushBookConfig(false) end
+end
+
+-- Fork (WebDAV): the furthest place read. A place counts after the reader
+-- stays on it for Furthest.DWELL_SECONDS, and only when they got there by
+-- turning pages, so a jump from the table of contents never sets it.
+function ReadestSync:cancelFurthestTask()
+    if self.furthest_task then
+        UIManager:unschedule(self.furthest_task)
+        self.furthest_task = nil
+    end
+end
+
+function ReadestSync:scheduleFurthest(fraction, epoch)
+    self:cancelFurthestTask()
+    self.furthest_task = function()
+        self.furthest_task = nil
+        self:writeFurthest(fraction, epoch)
+    end
+    UIManager:scheduleIn(Furthest.DWELL_SECONDS, self.furthest_task)
+end
+
+function ReadestSync:noteFurthest()
+    if not self.reading_started then return end
+    local fraction = self:currentFraction()
+    if fraction == nil then return end
+    local previous = self.furthest_fraction
+    self.furthest_fraction = fraction
+    if fraction == previous then return end
+    self:cancelFurthestTask()
+    local now = os.time()
+    if now < (self.not_reading_until or 0) or now < (SyncConfig.quiet_until or 0) then return end
+    local furthest = self:readFurthest()
+    if furthest and fraction <= furthest.fraction then return end
+    if not Furthest.counts_as_reading(previous, fraction) then return end
+    self:scheduleFurthest(fraction, furthest and furthest.epoch or 0)
+end
+
+function ReadestSync:goToFurthest()
+    local ui = self.ui
+    local furthest = self:readFurthest()
+    if not (furthest and ui and ui.document) then
+        UIManager:show(InfoMessage:new{ text = _("No furthest page recorded yet"), timeout = 2 })
+        return
+    end
+    if ui.link and ui.link.addCurrentLocationToStack then ui.link:addCurrentLocationToStack() end
+    local xpointer = furthest.xpointer
+    if type(xpointer) == "string" and xpointer ~= "" and ui.document.compareXPointers then
+        local ok, cmp = pcall(ui.document.compareXPointers, ui.document, xpointer, xpointer)
+        if ok and cmp ~= nil then
+            ui:handleEvent(Event:new("GotoXPointer", xpointer))
+            return
+        end
+    end
+    local total = ui.document:getPageCount()
+    local page = math.max(1, math.min(total, math.floor(furthest.fraction * total + 0.5)))
+    ui:handleEvent(Event:new("GotoPage", page))
+end
+
+function ReadestSync:resetFurthest()
+    local fraction = self:currentFraction()
+    if fraction == nil then return end
+    self:cancelFurthestTask()
+    self:writeFurthest(fraction, os.time() * 1000)
+    UIManager:show(InfoMessage:new{ text = _("Furthest page reset to here"), timeout = 2 })
+end
+
 function ReadestSync:onReaderReady()
     self.reading_started = true
     self.not_reading_until = os.time() + OPEN_SETTLE_SECONDS
     self.last_position = self:currentPosition()
+    self.furthest_fraction = self:currentFraction()
+    -- Nothing recorded yet: the place the book opens at counts once it is read.
+    if self:webdavOn() and not self:readFurthest() and self.furthest_fraction then
+        self:scheduleFurthest(self.furthest_fraction, 0)
+    end
     if self.settings.auto_sync and self:syncOn() then
         -- Defer the per-book pull so the reader is interactive first (issue #5006).
         self:scheduleBackgroundPull(BACKGROUND_PULL_DELAY)
@@ -858,6 +964,28 @@ function ReadestSync:addToMainMenu(menu_items)
                 end,
                 callback = function()
                     self:pushBookConfig(true)
+                end,
+            },
+            {
+                text_func = function()
+                    local furthest = self.ui and self.ui.document and self:readFurthest()
+                    if not furthest then return _("Go to furthest page read") end
+                    return T(_("Go to furthest page read (%1%)"), math.floor(furthest.fraction * 100 + 0.5))
+                end,
+                enabled_func = function()
+                    return self:webdavOn() and self.ui.document ~= nil and self:readFurthest() ~= nil
+                end,
+                callback = function()
+                    self:goToFurthest()
+                end,
+            },
+            {
+                text = _("Reset furthest page to here"),
+                enabled_func = function()
+                    return self:webdavOn() and self.ui.document ~= nil
+                end,
+                callback = function()
+                    self:resetFurthest()
                 end,
             },
             {
@@ -1412,7 +1540,10 @@ function ReadestSync:onReadestPullBooks()
 end
 
 function ReadestSync:onPageUpdate(page)
-    if page and self:webdavOn() then self:notePageTurn() end
+    if page and self:webdavOn() then
+        self:noteFurthest()
+        self:notePageTurn()
+    end
     if self.settings.auto_sync and self:syncOn() and page then
         if self.delayed_push_task then
             UIManager:unschedule(self.delayed_push_task)

@@ -463,6 +463,31 @@ describe("SyncConfig position clock (WebDAV)", function()
         ui._values.readest_sync.progress_clock = 5000
         assert.are.equal(os.time() * 1000, push({}).updatedAt)
     end)
+    it("sends the furthest place read with the position, and only in WebDAV mode", function()
+        local furthest = { epoch = 0, fraction = 0.6, reachedAt = 1, xpointer = "/body/f" }
+        ui._values.readest_sync.furthest = furthest
+        assert.same(furthest, push({ uses_position_clock = true }).furthest)
+        assert.is_nil(push({}).furthest)
+    end)
+    it("takes a larger furthest place read from a pull without moving the reader", function()
+        ui._values.readest_sync.furthest = { epoch = 0, fraction = 0.3, reachedAt = 1 }
+        local client = { pullChanges = function(_, _, cb)
+            cb(true, { configs = { { progress = "[ 50, 100 ]", updatedAt = 1,
+                furthest = { epoch = 0, fraction = 0.8, reachedAt = 2, xpointer = "/body/far" } } } })
+        end }
+        SyncConfig:pull(ui, {}, client, "book", "meta", false)
+        assert.are.equal(0.8, ui._values.readest_sync.furthest.fraction)
+        assert.are.equal("/body/far", ui._values.readest_sync.furthest.xpointer)
+    end)
+    it("keeps its own furthest place read when the pulled one is shorter", function()
+        ui._values.readest_sync.furthest = { epoch = 0, fraction = 0.8, reachedAt = 1 }
+        local client = { pullChanges = function(_, _, cb)
+            cb(true, { configs = { { progress = "[ 50, 100 ]", updatedAt = 1,
+                furthest = { epoch = 0, fraction = 0.3, reachedAt = 2 } } } })
+        end }
+        SyncConfig:pull(ui, {}, client, "book", "meta", false)
+        assert.are.equal(0.8, ui._values.readest_sync.furthest.fraction)
+    end)
     it("makes an explicit push the newest position", function()
         ui._values.readest_sync.progress_clock = 5000
         local sent = push({ uses_position_clock = true }, true)
