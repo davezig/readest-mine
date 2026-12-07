@@ -218,6 +218,65 @@ describe('mergeBookConfig position clock', () => {
   });
 });
 
+/**
+ * Fork: the furthest place read merges by the larger fraction, whichever side
+ * wins the position, because the position can be overwritten and the furthest
+ * must not be.
+ */
+describe('mergeBookConfig furthest position', () => {
+  const far = { epoch: 0, fraction: 0.7, reachedAt: 10, xpointer: '/far' };
+  const near = { epoch: 0, fraction: 0.2, reachedAt: 20, xpointer: '/near' };
+
+  test('the remote furthest is taken even when the local position wins', () => {
+    const local: BookConfig = {
+      updatedAt: 5000,
+      progressUpdatedAt: 900,
+      progress: [60, 100],
+      furthest: near,
+      booknotes: [],
+    };
+    const { config } = mergeBookConfig(
+      local,
+      envelope({ config: { updatedAt: 100, furthest: far } }),
+    );
+    expect(config.furthest).toEqual(far);
+  });
+
+  test('the local furthest is kept when the remote one is shorter', () => {
+    const local: BookConfig = { updatedAt: 1, furthest: far, booknotes: [] };
+    const { config } = mergeBookConfig(
+      local,
+      envelope({ config: { updatedAt: 500, furthest: near } }),
+    );
+    expect(config.furthest).toEqual(far);
+  });
+
+  test('a remote reset replaces a larger local furthest', () => {
+    const reset = { epoch: 3, fraction: 0.1, reachedAt: 30 };
+    const local: BookConfig = { updatedAt: 1, furthest: far, booknotes: [] };
+    const { config } = mergeBookConfig(
+      local,
+      envelope({ config: { updatedAt: 100, furthest: reset } }),
+    );
+    expect(config.furthest).toEqual(reset);
+  });
+
+  test('an unusable remote furthest is ignored', () => {
+    const local: BookConfig = { updatedAt: 1, furthest: near, booknotes: [] };
+    const bad = { fraction: 9 } as unknown as BookConfig['furthest'];
+    const { config } = mergeBookConfig(
+      local,
+      envelope({ config: { updatedAt: 100, furthest: bad } }),
+    );
+    expect(config.furthest).toEqual(near);
+  });
+
+  test('a book with no furthest on either side gets no furthest key', () => {
+    const { config } = mergeBookConfig({ updatedAt: 1, booknotes: [] }, envelope());
+    expect('furthest' in config).toBe(false);
+  });
+});
+
 describe('mergeBookConfig read-aloud packs', () => {
   test('unions both sides even when the remote config is older', () => {
     // Recording audio never bumps updatedAt (it must not move progress), so

@@ -51,6 +51,14 @@ describe('wire envelope (frozen)', () => {
     expect(buildRemotePayload(book, config, 'dev-1').config.updatedAt).toBe(42);
   });
 
+  test('buildRemotePayload carries the furthest position, and omits it when there is none', () => {
+    const furthest = { epoch: 0, fraction: 0.6, reachedAt: 7, xpointer: '/body/p' };
+    expect(buildRemotePayload(book, { ...config, furthest }, 'dev-1').config.furthest).toEqual(
+      furthest,
+    );
+    expect('furthest' in buildRemotePayload(book, config, 'dev-1').config).toBe(false);
+  });
+
   test('a book never read on this device sends a zero position clock', () => {
     const { progressUpdatedAt: _omit, ...unread } = config;
     expect(buildRemotePayload(book, unread as BookConfig, 'dev-1').config.updatedAt).toBe(0);

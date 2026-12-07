@@ -4,6 +4,7 @@ import { resolveReferencePageCount } from '@/utils/progress';
 import { bookGroupDiffers, pickFresherGroup } from '@/utils/book';
 import { incomingNoteWins } from '@/utils/booknoteStamp';
 import { RemoteBookConfig } from './wire';
+import { mergeFurthest, normalizeFurthest } from './furthest';
 
 /**
  * Declarative merge policies for the file-sync engine. Each function is
@@ -114,6 +115,11 @@ export const mergeBookConfig = (
         updatedAt: Math.max(localConfigUpdated, remoteConfigUpdated),
       } as BookConfig)
     : ({ ...filteredRemote, ...local } as BookConfig);
+  // Fork: the furthest place read takes the larger fraction whichever side won
+  // the position, so a position that was overwritten can't take it back.
+  const furthest = mergeFurthest(local.furthest, normalizeFurthest(remote.config.furthest));
+  if (furthest) merged.furthest = furthest;
+  else delete merged.furthest;
   const notes = mergeNotes(local.booknotes ?? [], remote.booknotes ?? []);
   merged.booknotes = notes;
   // A union, whichever side won the scalars: recording audio never bumps

@@ -89,6 +89,9 @@ export const buildRemotePayload = (
     // position, and `config.updatedAt` also moves when a book is merely
     // opened, so sending it let an unread book beat one that was being read.
     updatedAt: config.progressUpdatedAt ?? 0,
+    // Fork: the furthest place read. Its own merge rule (the larger fraction),
+    // so it travels beside the position and not under its clock.
+    ...(config.furthest ? { furthest: config.furthest } : {}),
   };
   const referencePageCount = config.viewSettings?.referencePageCount;
   return {

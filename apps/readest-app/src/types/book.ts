@@ -774,7 +774,29 @@ export interface BookConfig {
    */
   progressUpdatedAt?: number;
 
+  /**
+   * Fork: the furthest place read in the book, on any device. Merged by taking
+   * the larger fraction, never by clock, so a position that gets overwritten
+   * can't take it back. See services/sync/file/furthest.ts.
+   */
+  furthest?: FurthestPosition;
+
   updatedAt: number;
+}
+
+/** Fork: see BookConfig.furthest. */
+export interface FurthestPosition {
+  /** Reset marker: a higher epoch replaces everything recorded before it. */
+  epoch: number;
+  /** Where in the book, 0..1. The one value every device can compare. */
+  fraction: number;
+  progress?: [number, number];
+  /** CFI, when a Readest copy recorded it. */
+  location?: string;
+  /** KOReader's form of the position. */
+  xpointer?: string;
+  reachedAt: number;
+  deviceId?: string;
 }
 
 export interface AudiobookFile {

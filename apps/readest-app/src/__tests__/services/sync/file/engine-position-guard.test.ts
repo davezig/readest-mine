@@ -115,6 +115,55 @@ describe('FileSyncEngine.pushBookConfig position guard', () => {
     expect(written).toHaveLength(0);
   });
 
+  describe('furthest position', () => {
+    const farther = { epoch: 0, fraction: 0.8, reachedAt: 900, deviceId: 'phone' };
+    const shorter = { epoch: 0, fraction: 0.3, reachedAt: 900, deviceId: 'phone' };
+    const withFurthest = (furthest: object) =>
+      JSON.stringify({
+        ...JSON.parse(remoteJson),
+        config: { ...JSON.parse(remoteJson).config, furthest },
+      });
+
+    test('a further place read is written even while the remote position is kept', async () => {
+      const [written] = await push(remoteJson, {
+        ...unread,
+        booknotes: [note('remote-note')],
+        furthest: farther,
+      });
+      expect(written.config).toMatchObject({ location: 'far', updatedAt: 500, furthest: farther });
+    });
+
+    test('a shorter local furthest never replaces the remote one', async () => {
+      const remote = withFurthest(farther);
+      const [written] = await push(remote, {
+        ...unread,
+        progressUpdatedAt: 700,
+        furthest: shorter,
+      });
+      expect(written.config.furthest).toEqual(farther);
+      expect(written.config.location).toBe('start');
+    });
+
+    test('writes nothing when neither the position, the notes nor the furthest has news', async () => {
+      const remote = withFurthest(farther);
+      const written = await push(remote, {
+        ...unread,
+        booknotes: [note('remote-note')],
+        furthest: shorter,
+      });
+      expect(written).toHaveLength(0);
+    });
+
+    test('the send-only strategy writes its own furthest', async () => {
+      const [written] = await push(
+        withFurthest(farther),
+        { ...unread, furthest: shorter },
+        { blind: true },
+      );
+      expect(written.config.furthest).toEqual(shorter);
+    });
+  });
+
   test('with no remote file the local position is written with its clock', async () => {
     const [written] = await push(null, { ...unread, progressUpdatedAt: 300 });
     expect(written.config).toMatchObject({ location: 'start', updatedAt: 300 });

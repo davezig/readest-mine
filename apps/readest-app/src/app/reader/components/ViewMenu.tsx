@@ -7,7 +7,7 @@ import { PiGear, PiChartBar, PiCardsThree } from 'react-icons/pi';
 import { TbSunMoon } from 'react-icons/tb';
 import { MdZoomOut, MdZoomIn, MdCheck, MdInfoOutline, MdOutlineSensors } from 'react-icons/md';
 import { MdRemove, MdAdd, MdContrast } from 'react-icons/md';
-import { MdSync, MdSyncProblem } from 'react-icons/md';
+import { MdOutlineFlag, MdRestartAlt, MdSync, MdSyncProblem } from 'react-icons/md';
 import { IoMdExpand } from 'react-icons/io';
 import { IoShareOutline } from 'react-icons/io5';
 import { setReadingStatsDialogVisible } from '@/components/stats/ReadingStatsDialog';
@@ -182,6 +182,17 @@ const ViewMenu: React.FC<ViewMenuProps> = ({
     // BookOrbit may be in manual mode (#6029), where nothing is ever pending
     // and the flush above does nothing, so ask it for a real push.
     eventDispatcher.dispatch('push-kosync', { bookKey, provider: 'bookorbit' });
+  };
+
+  // Fork: the furthest page read, tracked by useFileSync.
+  const handleGoToFurthest = () => {
+    setIsDropdownOpen?.(false);
+    eventDispatcher.dispatch('go-to-furthest', { bookKey });
+  };
+
+  const handleResetFurthest = () => {
+    setIsDropdownOpen?.(false);
+    eventDispatcher.dispatch('reset-furthest', { bookKey });
   };
 
   const handleStartRSVP = () => {
@@ -590,6 +601,28 @@ const ViewMenu: React.FC<ViewMenuProps> = ({
             }}
           >
             <MdInfoOutline size={16} />
+          </button>
+        }
+      />
+
+      <MenuItem
+        label={_('Go to furthest page')}
+        description={
+          config?.furthest
+            ? `${Math.round(config.furthest.fraction * 100)}%`
+            : _('Nothing recorded yet')
+        }
+        Icon={MdOutlineFlag}
+        disabled={!config?.furthest}
+        onClick={handleGoToFurthest}
+        siblings={
+          <button
+            aria-label={_('Reset furthest page to here')}
+            title={_('Reset furthest page to here')}
+            className='hover:bg-base-300 text-base-content/70 mx-1 rounded-md px-2'
+            onClick={handleResetFurthest}
+          >
+            <MdRestartAlt size={16} />
           </button>
         }
       />

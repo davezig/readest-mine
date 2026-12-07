@@ -43,6 +43,7 @@ import {
   resolvePublishedBook,
   shouldApplyRemoteBookMetadata,
 } from './merge';
+import { mergeFurthest, normalizeFurthest, sameFurthest } from './furthest';
 
 export type SyncStrategy = 'silent' | 'send' | 'receive';
 
@@ -69,6 +70,7 @@ const noteStamp = ({ id, updatedAt, deletedAt }: BookNote) =>
 const configChanged = (local: BookConfig, merged: BookConfig, notes: BookNote[]) => {
   if (merged.location !== local.location) return true;
   if (merged.progress?.[0] !== local.progress?.[0]) return true;
+  if (!sameFurthest(merged.furthest, local.furthest)) return true;
   const known = new Set((local.booknotes ?? []).map(noteStamp));
   return notes.length !== known.size || notes.some((note) => !known.has(noteStamp(note)));
 };
@@ -480,6 +482,11 @@ export class FileSyncEngine {
     // `blind` is the send-only strategy, where this device is authoritative.
     const remote = options.blind ? null : parseRemotePayload(await this.provider.readText(path));
     const payload = buildRemotePayload(book, config, deviceId);
+    // The furthest place read is never taken back: it merges by the larger
+    // fraction against whatever the remote holds, whichever position wins.
+    const remoteFurthest = normalizeFurthest(remote?.config.furthest);
+    const furthest = mergeFurthest(config.furthest, remoteFurthest);
+    if (furthest) payload.config.furthest = furthest;
     let body = JSON.stringify(payload);
     if (remote && remotePositionClock(remote) > (config.progressUpdatedAt ?? 0)) {
       console.info('file sync: kept the newer remote position', {
@@ -490,12 +497,11 @@ export class FileSyncEngine {
       });
       const notes = mergeNotes(remote.booknotes ?? [], config.booknotes ?? []);
       const known = new Set((remote.booknotes ?? []).map(noteStamp));
-      if (notes.length === known.size && notes.every((note) => known.has(noteStamp(note)))) {
-        return;
-      }
+      const noNewNotes = notes.length === known.size && notes.every((n) => known.has(noteStamp(n)));
+      if (noNewNotes && sameFurthest(furthest, remoteFurthest)) return;
       body = JSON.stringify({
         ...payload,
-        config: remote.config,
+        config: { ...remote.config, ...(furthest ? { furthest } : {}) },
         booknotes: notes,
         writerDeviceId: remote.writerDeviceId,
         writerVersion: remote.writerVersion,

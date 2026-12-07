@@ -4,6 +4,7 @@ import { useEnv } from '@/context/EnvContext';
 import { useBookDataStore } from '@/store/bookDataStore';
 import { useReaderStore } from '@/store/readerStore';
 import { useBookProgress } from '@/store/readerProgressStore';
+import { FURTHEST_DWELL_MS, countsAsReading } from '@/services/sync/file/furthest';
 import { useSettingsStore } from '@/store/settingsStore';
 import { useQuotaStats } from '@/hooks/useQuotaStats';
 import { useTranslation } from '@/hooks/useTranslation';
@@ -152,6 +153,13 @@ export const useFileSync = (bookKey: string) => {
   const previousLocationRef = useRef<string | undefined>(undefined);
   /** Fork: location changes before this time are not page turns. */
   const notReadingUntilRef = useRef(0);
+  /** Fork: the fraction at the previous location, to tell page turning from a jump. */
+  const previousFractionRef = useRef<number | undefined>(undefined);
+  /** Fork: the pending "read it long enough" timer for the furthest place. */
+  const furthestTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  /** Fork: the latest progress, for handlers that outlive a render. */
+  const latestProgressRef = useRef(progress);
+  latestProgressRef.current = progress;
   /** Backends whose book binary this instance already pushed. */
   const fileSyncedRef = useRef(new Set<FileSyncBackendKind>());
   /** Backends whose cover this instance already pushed. */
@@ -783,6 +791,104 @@ export const useFileSync = (bookKey: string) => {
     if (!progress?.location) return;
     markDirtyAndSchedule();
   }, [isReady, progress?.location, markDirtyAndSchedule]);
+
+  /**
+   * Fork: record `location` as the furthest place read. `epoch` is the current
+   * one to extend the record, or a new one (the time) to reset it.
+   */
+  const writeFurthest = useCallback(
+    async (location: string, fraction: number, epoch: number) => {
+      const config = getConfig(bookKey);
+      if (!config) return;
+      const { xpointer } = await withCurrentXPointer({ ...config, location });
+      setConfig(bookKey, {
+        furthest: {
+          epoch,
+          fraction,
+          progress: config.progress,
+          location,
+          ...(xpointer ? { xpointer } : {}),
+          reachedAt: Date.now(),
+        },
+      });
+      const latest = getConfig(bookKey);
+      if (latest) await saveConfig(envConfig, bookKey, latest, settings);
+      markDirtyAndSchedule();
+    },
+    [
+      bookKey,
+      getConfig,
+      setConfig,
+      saveConfig,
+      envConfig,
+      settings,
+      withCurrentXPointer,
+      markDirtyAndSchedule,
+    ],
+  );
+
+  // Fork: a place counts as the furthest read only after the reader stays on it
+  // for FURTHEST_DWELL_MS, and only when they turned pages to get there. A jump
+  // from the table of contents, or a drag of the progress bar, starts nothing.
+  // A book with no furthest yet takes the place it opens at once it is read.
+  useEffect(() => {
+    const location = progress?.location;
+    const fraction = progress?.fraction;
+    if (!location || typeof fraction !== 'number') return;
+    const previous = previousFractionRef.current;
+    previousFractionRef.current = fraction;
+    clearTimeout(furthestTimerRef.current);
+    const furthest = getConfig(bookKey)?.furthest;
+    const reading =
+      previous === undefined
+        ? !furthest
+        : Date.now() >= notReadingUntilRef.current && countsAsReading(previous, fraction);
+    if (!reading || (furthest && fraction <= furthest.fraction)) return;
+    furthestTimerRef.current = setTimeout(() => {
+      const current = getConfig(bookKey)?.furthest;
+      if (current && fraction <= current.fraction) return;
+      void writeFurthest(location, fraction, current?.epoch ?? 0);
+    }, FURTHEST_DWELL_MS);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [progress?.location]);
+
+  useEffect(() => () => clearTimeout(furthestTimerRef.current), []);
+
+  // Fork: "Go to furthest page" and "Reset furthest page to here" in the view menu.
+  useEffect(() => {
+    const forThisBook = (event: CustomEvent) =>
+      !event.detail?.bookKey || event.detail.bookKey === bookKey;
+    const hint = (message: string) => eventDispatcher.dispatch('hint', { bookKey, message });
+    const handleGoTo = async (event: CustomEvent) => {
+      if (!forThisBook(event)) return;
+      const furthest = getConfig(bookKey)?.furthest;
+      if (!furthest) {
+        hint(_('No furthest page recorded yet'));
+        return;
+      }
+      const cfi =
+        furthest.location || (furthest.xpointer ? await cfiFromXPointer(furthest.xpointer) : null);
+      const view = getView(bookKey);
+      if (!cfi || !view) {
+        hint(_('Could not go to the furthest page'));
+        return;
+      }
+      await view.goTo(cfi);
+    };
+    const handleReset = async (event: CustomEvent) => {
+      if (!forThisBook(event)) return;
+      const { location, fraction } = latestProgressRef.current ?? {};
+      if (!location || typeof fraction !== 'number') return;
+      await writeFurthest(location, fraction, Date.now());
+      hint(_('Furthest page reset to here'));
+    };
+    eventDispatcher.on('go-to-furthest', handleGoTo);
+    eventDispatcher.on('reset-furthest', handleReset);
+    return () => {
+      eventDispatcher.off('go-to-furthest', handleGoTo);
+      eventDispatcher.off('reset-furthest', handleReset);
+    };
+  }, [bookKey, _, getConfig, getView, cfiFromXPointer, writeFurthest]);
 
   // Booknote mutations: hash on length + max(updatedAt, deletedAt) so a pure
   // re-render with a fresh array reference doesn't fire a push.

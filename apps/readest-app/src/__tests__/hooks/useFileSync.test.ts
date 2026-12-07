@@ -6,6 +6,7 @@ import type { SystemSettings } from '@/types/settings';
 import type { FileSyncBackendKind } from '@/services/sync/file/providerRegistry';
 import { FileSyncError } from '@/services/sync/file/provider';
 import { eventDispatcher } from '@/utils/event';
+import { FURTHEST_DWELL_MS } from '@/services/sync/file/furthest';
 
 const waitFor = <T>(callback: () => T | Promise<T>) =>
   waitForWithOptions(callback, { interval: 1 });
@@ -138,9 +139,12 @@ vi.mock('@/store/bookDataStore', () => {
   return { useBookDataStore };
 });
 
+const viewState = vi.hoisted(() => ({
+  view: null as null | { goTo: (cfi: string) => Promise<void> },
+}));
 vi.mock('@/store/readerStore', () => {
   const state = {
-    getView: () => null,
+    getView: () => viewState.view,
     getViewsById: () => [],
     getViewState: () => ({ previewMode: false }),
   };
@@ -153,9 +157,12 @@ vi.mock('@/store/readerStore', () => {
 // Mutable so lock tests can drive the real user path: dispatch the manual
 // pull event, then change the location (a page turn) to make the open-book
 // effect re-fire, instead of calling the uploaders directly.
-const progressState = vi.hoisted(() => ({ location: 'local-loc' }));
+const progressState = vi.hoisted(() => ({
+  location: 'local-loc',
+  fraction: undefined as number | undefined,
+}));
 vi.mock('@/store/readerProgressStore', () => ({
-  useBookProgress: () => ({ location: progressState.location }),
+  useBookProgress: () => ({ location: progressState.location, fraction: progressState.fraction }),
 }));
 
 const { useFileSync } = await import('@/app/reader/hooks/useFileSync');
@@ -186,6 +193,8 @@ beforeEach(() => {
   } as unknown as SystemSettings;
   bookDataState.config = { updatedAt: 1, location: 'local-loc', booknotes: [] };
   progressState.location = 'local-loc';
+  progressState.fraction = undefined;
+  viewState.view = null;
   pushBookConfig.mockResolvedValue(undefined);
   pullBookConfig.mockResolvedValue({ applied: false } as never);
   pushBookFile.mockResolvedValue({ uploaded: true });
@@ -559,5 +568,119 @@ describe('useFileSync position clock', () => {
     await flush();
 
     expect(stampCalls()).toHaveLength(0);
+  });
+});
+
+/**
+ * Fork: the furthest place read. A position only counts after the reader stays
+ * on it for the dwell time, and only when they got there by turning pages, so
+ * jumping to the end from the table of contents can't set it.
+ */
+describe('useFileSync furthest position', () => {
+  const startFurthest = { epoch: 0, fraction: 0.4, reachedAt: 1, location: 'loc-0.4' };
+  const furthestWrites = () =>
+    setConfigMock.mock.calls.filter(
+      ([, partial]) => !!(partial as Partial<BookConfig>).furthest,
+    ) as Array<[string, { furthest: NonNullable<BookConfig['furthest']> }]>;
+
+  // Fake only time itself: the hook's async setup runs on microtasks.
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const advance = (ms: number) =>
+    act(async () => {
+      await vi.advanceTimersByTimeAsync(ms);
+    });
+
+  const open = async (furthest?: BookConfig['furthest']) => {
+    bookDataState.config = { updatedAt: 1, location: 'local-loc', booknotes: [], furthest };
+    progressState.location = 'loc-0.4';
+    progressState.fraction = 0.4;
+    const hook = renderHook(() => useFileSync('h1-view1'));
+    await advance(3_000); // the book settles after opening
+    return hook;
+  };
+
+  const turnTo = (hook: { rerender: () => void }, location: string, fraction: number) => {
+    progressState.location = location;
+    progressState.fraction = fraction;
+    return act(async () => hook.rerender());
+  };
+
+  test('a page turned forward and read for the dwell time becomes the furthest', async () => {
+    const hook = await open(startFurthest);
+    await turnTo(hook, 'loc-next', 0.41);
+    await advance(FURTHEST_DWELL_MS + 100);
+
+    expect(furthestWrites()).toHaveLength(1);
+    expect(furthestWrites()[0]![1].furthest).toMatchObject({
+      fraction: 0.41,
+      location: 'loc-next',
+      epoch: 0,
+    });
+  });
+
+  test('leaving a page before the dwell time does not count', async () => {
+    const hook = await open(startFurthest);
+    await turnTo(hook, 'loc-next', 0.41);
+    await advance(FURTHEST_DWELL_MS - 1_000);
+    await turnTo(hook, 'loc-next-2', 0.42);
+    await advance(FURTHEST_DWELL_MS - 1_000);
+
+    expect(furthestWrites()).toHaveLength(0);
+  });
+
+  test('a jump forward, as from the table of contents, does not count even when read', async () => {
+    const hook = await open(startFurthest);
+    await turnTo(hook, 'loc-end', 0.95);
+    await advance(FURTHEST_DWELL_MS * 3);
+
+    expect(furthestWrites()).toHaveLength(0);
+  });
+
+  test('reading earlier pages again never lowers the furthest', async () => {
+    const hook = await open(startFurthest);
+    await turnTo(hook, 'loc-earlier', 0.39);
+    await advance(FURTHEST_DWELL_MS * 3);
+
+    expect(furthestWrites()).toHaveLength(0);
+  });
+
+  test('a book with no furthest yet takes the place it opens at, once it is read', async () => {
+    await open(undefined);
+    await advance(FURTHEST_DWELL_MS + 100);
+
+    expect(furthestWrites()).toHaveLength(1);
+    expect(furthestWrites()[0]![1].furthest).toMatchObject({ fraction: 0.4, location: 'loc-0.4' });
+  });
+
+  test('"go to furthest" takes the reader to it', async () => {
+    const goTo = vi.fn(async () => {});
+    viewState.view = { goTo };
+    await open(startFurthest);
+
+    await act(async () => {
+      await eventDispatcher.dispatch('go-to-furthest', { bookKey: 'h1-view1' });
+    });
+
+    expect(goTo).toHaveBeenCalledWith('loc-0.4');
+  });
+
+  test('"reset furthest" makes the current place the furthest, beating any earlier one', async () => {
+    await open({ ...startFurthest, fraction: 0.9, location: 'loc-0.9' });
+    progressState.fraction = 0.4;
+
+    await act(async () => {
+      await eventDispatcher.dispatch('reset-furthest', { bookKey: 'h1-view1' });
+    });
+
+    expect(furthestWrites()).toHaveLength(1);
+    const reset = furthestWrites()[0]![1].furthest;
+    expect(reset).toMatchObject({ fraction: 0.4, location: 'loc-0.4' });
+    expect(reset.epoch).toBeGreaterThan(0);
   });
 });
