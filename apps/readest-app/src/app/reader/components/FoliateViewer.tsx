@@ -171,7 +171,8 @@ const PositionFollowers: React.FC<{
     useKOSync(bookKey, bookOrbitProgressProvider),
     useKOSync(bookKey, grimmoryProgressProvider),
   ];
-  const { syncConflict, resolveSyncConflict } = useFileSync(bookKey);
+  // Optional access: the viewer's tests stub this hook out with no return value.
+  const fileSync = useFileSync(bookKey) as ReturnType<typeof useFileSync> | undefined;
   useTextTranslation(bookKey, viewRef.current);
 
   return (
@@ -187,7 +188,12 @@ const PositionFollowers: React.FC<{
           />
         ) : null,
       )}
-      <SyncChoiceDialog conflict={syncConflict} onChoose={resolveSyncConflict} />
+      {fileSync && (
+        <SyncChoiceDialog
+          conflict={fileSync.syncConflict}
+          onChoose={fileSync.resolveSyncConflict}
+        />
+      )}
     </>
   );
 };
