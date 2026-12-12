@@ -27,6 +27,8 @@ const pushBookConfig = vi.fn(
 const pullBookConfig = vi.fn(
   async (_book: Book, _config: BookConfig) => ({ applied: false }) as never,
 );
+const pushDeviceRecord = vi.fn(async (_book: Book, _record: unknown) => undefined);
+const pullDeviceRecords = vi.fn(async (_book: Book, _pairing?: unknown) => [] as unknown[]);
 const pushBookFile = vi.fn(async (_book: Book) => ({ uploaded: true }));
 const pushBookCover = vi.fn(async (_book: Book) => ({ uploaded: true }));
 
@@ -34,6 +36,8 @@ vi.mock('@/services/sync/file/engine', () => ({
   FileSyncEngine: vi.fn(function (this: Record<string, unknown>) {
     this['pushBookConfig'] = pushBookConfig;
     this['pullBookConfig'] = pullBookConfig;
+    this['pushDeviceRecord'] = pushDeviceRecord;
+    this['pullDeviceRecords'] = pullDeviceRecords;
     this['pushBookFile'] = pushBookFile;
     this['pushBookCover'] = pushBookCover;
   }),
@@ -822,5 +826,95 @@ describe('useFileSync sync conflict', () => {
     } finally {
       eventDispatcher.off('go-to-furthest', listener);
     }
+  });
+});
+
+/**
+ * Fork: each device publishes where it is in the book, and the reader menu can
+ * list every device that reads it.
+ */
+describe('useFileSync devices', () => {
+  const read: BookConfig = {
+    updatedAt: 9,
+    location: 'loc',
+    progress: [30, 100],
+    progressUpdatedAt: 5000,
+    booknotes: [],
+  };
+
+  beforeEach(() => {
+    routing.backends = ['webdav'];
+    pushDeviceRecord.mockClear();
+    pullDeviceRecords.mockReset();
+    pullDeviceRecords.mockResolvedValue([]);
+    bookDataState.config = { ...read };
+  });
+
+  test('a push publishes this device with its name, position and last page turn', async () => {
+    renderHook(() => useFileSync('h1-view1'));
+    await waitFor(() => expect(pushDeviceRecord).toHaveBeenCalled());
+    const record = pushDeviceRecord.mock.calls[0]?.[1];
+    expect(record).toMatchObject({
+      schemaVersion: 1,
+      fraction: 0.3,
+      progress: [30, 100],
+      positionAt: 5000,
+    });
+    expect(typeof (record as { deviceId: string }).deviceId).toBe('string');
+    expect(typeof (record as { deviceName: string }).deviceName).toBe('string');
+  });
+
+  test('a book that was never read publishes nothing', async () => {
+    bookDataState.config = { ...read, progressUpdatedAt: undefined };
+    renderHook(() => useFileSync('h1-view1'));
+    await waitFor(() => expect(pushBookConfig).toHaveBeenCalled());
+    expect(pushDeviceRecord).not.toHaveBeenCalled();
+  });
+
+  test('a failed device record never fails the progress push', async () => {
+    pushDeviceRecord.mockRejectedValueOnce(new Error('nope'));
+    renderHook(() => useFileSync('h1-view1'));
+    await waitFor(() => expect(pushDeviceRecord).toHaveBeenCalled());
+    expect(pushBookConfig).toHaveBeenCalled();
+  });
+
+  test('the devices event lists every device, marking which one this is', async () => {
+    const devices = [
+      { schemaVersion: 1, deviceId: 'k', deviceName: 'Kindle', fraction: 0.7, positionAt: 9000 },
+    ];
+    pullDeviceRecords.mockResolvedValue(devices);
+    const { result } = renderHook(() => useFileSync('h1-view1'));
+    await waitFor(() => expect(pushBookConfig).toHaveBeenCalled());
+    await act(async () => {
+      await eventDispatcher.dispatch('show-sync-devices', { bookKey: 'h1-view1' });
+    });
+    await waitFor(() => expect(result.current.deviceList?.loading).toBe(false));
+    const list = result.current.deviceList!;
+    // The Kindle's record, plus this device's own row from the live position.
+    expect(list.devices.map((d) => d.deviceId)).toEqual(['k', list.thisDeviceId]);
+    expect(list.devices[0]).toEqual(devices[0]);
+    expect(list.devices[1]).toMatchObject({ fraction: 0.3, positionAt: 5000 });
+    act(() => result.current.closeDeviceList());
+    expect(result.current.deviceList).toBeNull();
+  });
+
+  test('says so when the list cannot be read', async () => {
+    pullDeviceRecords.mockRejectedValue(new Error('offline'));
+    const { result } = renderHook(() => useFileSync('h1-view1'));
+    await waitFor(() => expect(pushBookConfig).toHaveBeenCalled());
+    await act(async () => {
+      await eventDispatcher.dispatch('show-sync-devices', { bookKey: 'h1-view1' });
+    });
+    await waitFor(() => expect(result.current.deviceList?.loading).toBe(false));
+    expect(result.current.deviceList?.failed).toBe(true);
+  });
+
+  test("another book's request is ignored", async () => {
+    const { result } = renderHook(() => useFileSync('h1-view1'));
+    await waitFor(() => expect(pushBookConfig).toHaveBeenCalled());
+    await act(async () => {
+      await eventDispatcher.dispatch('show-sync-devices', { bookKey: 'other-view' });
+    });
+    expect(result.current.deviceList).toBeNull();
   });
 });

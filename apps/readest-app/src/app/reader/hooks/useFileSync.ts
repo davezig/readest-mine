@@ -7,6 +7,11 @@ import { useBookProgress } from '@/store/readerProgressStore';
 import { FURTHEST_DWELL_MS, countsAsReading } from '@/services/sync/file/furthest';
 import { defaultDeviceName, needsSyncChoice } from '@/services/sync/file/conflict';
 import { progressFraction } from '@/services/sync/file/merge';
+import {
+  buildDeviceRecord,
+  mergeDeviceLists,
+  type DeviceRecord,
+} from '@/services/sync/file/devices';
 import { getOSPlatform } from '@/utils/misc';
 import { useSettingsStore } from '@/store/settingsStore';
 import { useQuotaStats } from '@/hooks/useQuotaStats';
@@ -128,6 +133,15 @@ export interface SyncConflict {
   furthestFraction?: number;
 }
 
+/** The devices reading this book, for the reader menu's Devices list. */
+export interface DeviceList {
+  loading: boolean;
+  failed?: boolean;
+  devices: DeviceRecord[];
+  /** Which row is this device. */
+  thisDeviceId: string;
+}
+
 export type SyncChoice = 'remote' | 'stay' | 'furthest';
 
 /** The remote position set aside while the reader decides. */
@@ -161,6 +175,8 @@ export const useFileSync = (bookKey: string) => {
   /** Fork: a pulled position waiting on the reader's choice, and what it would change. */
   const [syncConflict, setSyncConflict] = useState<SyncConflict | null>(null);
   const heldPositionRef = useRef<HeldPosition | null>(null);
+  /** Fork: the Devices list, while it is open. */
+  const [deviceList, setDeviceList] = useState<DeviceList | null>(null);
 
   const { userProfilePlan } = useQuotaStats();
   // Every enabled third-party backend syncs this book in parallel (#5062);
@@ -325,6 +341,15 @@ export const useFileSync = (bookKey: string) => {
   );
 
   /**
+   * Fork: the one id this device is known by in the Devices list, whichever
+   * backend it syncs through. The per-backend ids stay as they were.
+   */
+  const deviceIdFor = useCallback(
+    (kind: FileSyncBackendKind) => settings.replicaDeviceId || ensureDeviceId(kind),
+    [settings.replicaDeviceId, ensureDeviceId],
+  );
+
+  /**
    * Stamp `lastSyncedAt` for every kind in `kinds` in ONE settings write —
    * looping backends through the single-kind version would persist the whole
    * settings file once per backend, and with 4 enabled backends that is 4
@@ -476,6 +501,14 @@ export const useFileSync = (bookKey: string) => {
             console.warn('file sync pair pointer push failed', kind, e);
           }
         }
+        // Fork: publish where this device is, for the Devices list. Best
+        // effort, like the pair pointer.
+        try {
+          const record = buildDeviceRecord(deviceIdFor(kind), deviceName, config);
+          if (record) await engine.pushDeviceRecord(book, record);
+        } catch (e) {
+          console.warn('file sync device record push failed', kind, e);
+        }
         // This backend's session is proven live — clear its own expired-auth
         // notice without touching a sibling's (still-expired) one.
         authNotifiedRef.current.delete(kind);
@@ -505,6 +538,7 @@ export const useFileSync = (bookKey: string) => {
     sliceFor,
     pairingFor,
     ensureDeviceId,
+    deviceIdFor,
     deviceName,
     updateLastSyncedAt,
     handleSyncError,
@@ -992,6 +1026,43 @@ export const useFileSync = (bookKey: string) => {
     };
   }, [bookKey, _, getConfig, getView, cfiFromXPointer, writeFurthest]);
 
+  // Fork: the reader menu's Devices list. It reads every device's record from
+  // each backend this device pulls from, and shows this device's own row from
+  // the live position so it is never a push behind.
+  useEffect(() => {
+    const handleShow = async (event: CustomEvent) => {
+      if (event.detail?.bookKey !== bookKey) return;
+      const book = getBookData(bookKey)?.book;
+      const first = engines[0]?.kind;
+      const thisDeviceId = first ? deviceIdFor(first) : '';
+      setDeviceList({ loading: true, devices: [], thisDeviceId });
+      const found: DeviceRecord[] = [];
+      let readAny = false;
+      for (const { kind, engine } of engines) {
+        if (!book || !allowsPull(kind)) continue;
+        try {
+          found.push(...(await engine.pullDeviceRecords(book, pairingFor(kind))));
+          readAny = true;
+        } catch (e) {
+          console.warn('file sync device list failed', kind, e);
+        }
+      }
+      const config = getConfig(bookKey);
+      const own = config ? buildDeviceRecord(thisDeviceId, deviceName, config) : null;
+      if (own) found.push(own);
+      setDeviceList({
+        loading: false,
+        failed: !readAny,
+        devices: mergeDeviceLists(found),
+        thisDeviceId,
+      });
+    };
+    eventDispatcher.on('show-sync-devices', handleShow);
+    return () => eventDispatcher.off('show-sync-devices', handleShow);
+  }, [bookKey, engines, getBookData, getConfig, allowsPull, pairingFor, deviceIdFor, deviceName]);
+
+  const closeDeviceList = useCallback(() => setDeviceList(null), []);
+
   // Booknote mutations: hash on length + max(updatedAt, deletedAt) so a pure
   // re-render with a fresh array reference doesn't fire a push.
   const config = getConfig(bookKey);
@@ -1056,7 +1127,7 @@ export const useFileSync = (bookKey: string) => {
     };
   }, [debouncedPush]);
 
-  return { pushNow, pullNow, syncConflict, resolveSyncConflict };
+  return { pushNow, pullNow, syncConflict, resolveSyncConflict, deviceList, closeDeviceList };
 };
 
 export default useFileSync;

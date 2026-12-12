@@ -136,6 +136,7 @@ import AutoScrollSpeedOverlay from './AutoScrollSpeedOverlay';
 import Spinner from '@/components/Spinner';
 import KOSyncConflictResolver from './KOSyncResolver';
 import SyncChoiceDialog from './SyncChoiceDialog';
+import DevicesDialog from './DevicesDialog';
 import ImageViewer from './ImageViewer';
 import ImageContextMenu from './ImageContextMenu';
 import TableViewer from './TableViewer';
@@ -194,6 +195,7 @@ const PositionFollowers: React.FC<{
           onChoose={fileSync.resolveSyncConflict}
         />
       )}
+      {fileSync && <DevicesDialog list={fileSync.deviceList} onClose={fileSync.closeDeviceList} />}
     </>
   );
 };

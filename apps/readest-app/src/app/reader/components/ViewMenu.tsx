@@ -7,7 +7,7 @@ import { PiGear, PiChartBar, PiCardsThree } from 'react-icons/pi';
 import { TbSunMoon } from 'react-icons/tb';
 import { MdZoomOut, MdZoomIn, MdCheck, MdInfoOutline, MdOutlineSensors } from 'react-icons/md';
 import { MdRemove, MdAdd, MdContrast } from 'react-icons/md';
-import { MdOutlineFlag, MdRestartAlt, MdSync, MdSyncProblem } from 'react-icons/md';
+import { MdDevices, MdOutlineFlag, MdRestartAlt, MdSync, MdSyncProblem } from 'react-icons/md';
 import { IoMdExpand } from 'react-icons/io';
 import { IoShareOutline } from 'react-icons/io5';
 import { setReadingStatsDialogVisible } from '@/components/stats/ReadingStatsDialog';
@@ -188,6 +188,12 @@ const ViewMenu: React.FC<ViewMenuProps> = ({
   const handleGoToFurthest = () => {
     setIsDropdownOpen?.(false);
     eventDispatcher.dispatch('go-to-furthest', { bookKey });
+  };
+
+  // Fork: the devices reading this book, listed by useFileSync.
+  const handleShowDevices = () => {
+    setIsDropdownOpen?.(false);
+    eventDispatcher.dispatch('show-sync-devices', { bookKey });
   };
 
   const handleResetFurthest = () => {
@@ -626,6 +632,10 @@ const ViewMenu: React.FC<ViewMenuProps> = ({
           </button>
         }
       />
+
+      {syncStatus.providers.some((p) => p.kind !== 'readest') && (
+        <MenuItem label={_('Devices')} Icon={MdDevices} onClick={handleShowDevices} />
+      )}
 
       <hr aria-hidden='true' className='border-base-300 my-1' />
 

@@ -32,6 +32,15 @@ import {
   toPairedPayload,
 } from './pairing';
 import {
+  buildDevicePath,
+  buildDevicesDirPath,
+  isDeviceFileName,
+  mergeDeviceLists,
+  parseDeviceRecord,
+  sameDeviceRecord,
+  type DeviceRecord,
+} from './devices';
+import {
   isRemoteBookClockNewer,
   isRemoteBookRowNewer,
   isRemoteBookMissingLocally,
@@ -435,6 +444,83 @@ export class FileSyncEngine {
       }
     }
     return out;
+  }
+
+  /** Fork: the last device record this engine instance wrote, by book. */
+  private readonly deviceRecordsWritten = new Map<string, DeviceRecord>();
+
+  /**
+   * Fork: write this device's own record for the book (see devices.ts). Skipped
+   * when it is what this engine already wrote, so a push cycle without a page
+   * turn costs nothing.
+   */
+  async pushDeviceRecord(book: Book, record: DeviceRecord): Promise<void> {
+    if (sameDeviceRecord(this.deviceRecordsWritten.get(book.hash), record)) return;
+    const dirPath = buildDevicesDirPath(this.provider.rootPath, book.hash);
+    const path = buildDevicePath(this.provider.rootPath, book.hash, record.deviceId);
+    const dirs = [...ancestorsOf(`${dirPath}/.placeholder`), dirPath];
+    await this.ensureDirs(dirs);
+    const body = JSON.stringify(record);
+    try {
+      await this.provider.writeText(path, body);
+    } catch (e) {
+      if (!(e instanceof FileSyncError && e.status === 409)) throw e;
+      await this.ensureDirs(dirs);
+      await this.provider.writeText(path, body);
+    }
+    this.deviceRecordsWritten.set(book.hash, record);
+  }
+
+  /**
+   * Fork: every device that reads this book, and its paired copies, newest
+   * first. Best effort: an unreadable file or directory is skipped.
+   */
+  async pullDeviceRecords(book: Book, pairing?: PairingOptions): Promise<DeviceRecord[]> {
+    const hashes = [book.hash];
+    if (pairing && book.metaHash) {
+      const metaHash = book.metaHash;
+      try {
+        const entries = await this.provider.list(
+          buildPairDirPath(this.provider.rootPath, metaHash),
+        );
+        for (const entry of entries) {
+          if (entry.isDirectory) continue;
+          const otherHash = bookHashFromPairEntryName(entry.name);
+          if (!otherHash || otherHash === book.hash) continue;
+          const pair = parsePairEntry(await this.provider.readText(entry.path));
+          if (
+            pair &&
+            pair.bookHash === otherHash &&
+            pair.metaHash === metaHash &&
+            pair.contentFingerprint === pairing.contentFingerprint
+          ) {
+            hashes.push(otherHash);
+          }
+        }
+      } catch (e) {
+        if (e instanceof FileSyncError && e.code === 'AUTH_FAILED') throw e;
+      }
+    }
+    const records: DeviceRecord[] = [];
+    for (const hash of hashes) {
+      let entries: FileEntry[];
+      try {
+        entries = await this.provider.list(buildDevicesDirPath(this.provider.rootPath, hash));
+      } catch (e) {
+        if (e instanceof FileSyncError && e.code === 'AUTH_FAILED') throw e;
+        continue;
+      }
+      for (const entry of entries) {
+        if (entry.isDirectory || !isDeviceFileName(entry.name)) continue;
+        try {
+          const record = parseDeviceRecord(await this.provider.readText(entry.path));
+          if (record) records.push(record);
+        } catch (e) {
+          if (e instanceof FileSyncError && e.code === 'AUTH_FAILED') throw e;
+        }
+      }
+    }
+    return mergeDeviceLists(records);
   }
 
   /** Fork: books whose pointer this engine instance has already written. */
