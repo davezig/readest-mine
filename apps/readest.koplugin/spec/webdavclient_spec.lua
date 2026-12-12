@@ -201,4 +201,65 @@ describe("ReadestSync in WebDAV mode", function()
         assert.is_true(plugin:cloudOn())
         assert.is_false(plugin:webdavOn())
     end)
+
+    describe("device records", function()
+        local function pushWith(fake, config, calls)
+            local client = WebDavClient.new({ settings = { webdav_device_id = "kindle-1" },
+                fingerprint = "fp", run = runner(fake, calls or {}) })
+            local result
+            client:pushChanges({ configs = { config } }, function(ok) result = ok end)
+            return result
+        end
+        local config = { bookHash = "b", metaHash = "m", progress = { 30, 100 }, updatedAt = 5000 }
+
+        it("publishes this device's place after the position", function()
+            local sent
+            local fake = {
+                pushConfig = function() return "written" end,
+                pushPairEntry = function() end,
+                pushDeviceRecord = function(_, book, cfg, id) sent = { book, cfg.updatedAt, id } end,
+            }
+            assert.is_true(pushWith(fake, config))
+            assert.same({ "b", 5000, "kindle-1" }, sent)
+        end)
+        it("does not repeat an unchanged record in a session", function()
+            local count = 0
+            local fake = {
+                pushConfig = function() return "written" end,
+                pushPairEntry = function() end,
+                pushDeviceRecord = function() count = count + 1; return true end,
+            }
+            pushWith(fake, config)
+            pushWith(fake, config)
+            assert.are.equal(1, count)
+            pushWith(fake, { bookHash = "b", metaHash = "m", progress = { 31, 100 }, updatedAt = 6000 })
+            assert.are.equal(2, count)
+        end)
+        it("never fails the push when the record can't be written", function()
+            local fake = {
+                pushConfig = function() return "written" end,
+                pushPairEntry = function() end,
+                pushDeviceRecord = function() error("boom") end,
+            }
+            assert.is_true(pushWith(fake, config))
+        end)
+        it("answers a devices request", function()
+            local got
+            local fake = { pullDevices = function(_, book, meta, fp)
+                return { { deviceId = "k", fraction = 0.5, positionAt = 9, args = { book, meta, fp } } }
+            end }
+            local client = WebDavClient.new({ settings = {}, fingerprint = "fp", run = runner(fake, {}) })
+            client:listDevices({ book = "b", meta_hash = "m" }, function(ok, devices) got = { ok, devices } end)
+            assert.is_true(got[1])
+            assert.are.equal("k", got[2][1].deviceId)
+            assert.same({ "b", "m", "fp" }, got[2][1].args)
+        end)
+        it("reports a failed devices request", function()
+            local got
+            local fake = { pullDevices = function() error("offline") end }
+            local client = WebDavClient.new({ settings = {}, run = runner(fake, {}) })
+            client:listDevices({ book = "b", meta_hash = "m" }, function(ok) got = ok end)
+            assert.is_false(got)
+        end)
+    end)
 end)

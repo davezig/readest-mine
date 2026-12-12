@@ -22,6 +22,10 @@ WebDavClient.__index = WebDavClient
 -- book's fingerprint never changes, so one write per run is enough.
 local pairs_written = {}
 
+-- Device records already written this run, by book, position clock and place,
+-- so a push cycle that turned no page costs no request.
+local devices_written = {}
+
 local response_seq = 0
 
 -- opts: settings (the plugin settings), fingerprint (the open book's content
@@ -146,6 +150,10 @@ function WebDavClient:pushChanges(changes, callback)
     local fingerprint = self.fingerprint
     local pair_key = fingerprint and (config.bookHash .. ":" .. fingerprint)
     local write_pair = pair_key and not pairs_written[pair_key]
+    local progress = type(config.progress) == "table" and config.progress or {}
+    local device_key = table.concat({ config.bookHash, tostring(config.updatedAt),
+        tostring(progress[1]), tostring(progress[2]) }, ":")
+    local write_device = not devices_written[device_key]
     self.run(settings, function(dav)
         local outcome = dav:pushConfig(config.bookHash, config.metaHash, config,
             settings.webdav_device_id)
@@ -154,15 +162,38 @@ function WebDavClient:pushChanges(changes, callback)
             -- A missing pointer only delays pairing; it mustn't fail the push.
             pair_ok = pcall(dav.pushPairEntry, dav, config.bookHash, config.metaHash, fingerprint)
         end
-        return { outcome = outcome, pair_ok = pair_ok }
+        -- Same for this device's record, which feeds the Devices list.
+        local device_ok = nil
+        if write_device then
+            local wrote, written = pcall(dav.pushDeviceRecord, dav, config.bookHash, config,
+                settings.webdav_device_id)
+            device_ok = wrote and written == true
+        end
+        return { outcome = outcome, pair_ok = pair_ok, device_ok = device_ok }
     end, function(ok, result)
         if ok then
             if write_pair and result and result.pair_ok then pairs_written[pair_key] = true end
+            if write_device and result and result.device_ok then devices_written[device_key] = true end
             logger.info("ReadestSync: WebDAV push", result and result.outcome,
                 "position clock", config.updatedAt)
             callback(true, result or {}, 200)
         else
             logger.warn("ReadestSync: WebDAV push failed", result and result.message)
+            callback(false, failure(result))
+        end
+    end)
+end
+
+-- Fork: the devices reading this book, newest first (see WebDav:pullDevices).
+function WebDavClient:listDevices(params, callback)
+    local fingerprint = self.fingerprint
+    self.run(self.settings, function(dav)
+        return { devices = dav:pullDevices(params.book, params.meta_hash, fingerprint) }
+    end, function(ok, result)
+        if ok then
+            callback(true, type(result) == "table" and result.devices or {})
+        else
+            logger.warn("ReadestSync: WebDAV device list failed", result and result.message)
             callback(false, failure(result))
         end
     end)
@@ -176,6 +207,6 @@ function WebDavClient:testConnection(callback)
     end)
 end
 
-function WebDavClient._resetPairsWritten() pairs_written = {} end
+function WebDavClient._resetPairsWritten() pairs_written = {}; devices_written = {} end
 
 return WebDavClient

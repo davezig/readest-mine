@@ -463,6 +463,40 @@ function ReadestSync:goToFurthest()
     ui:handleEvent(Event:new("GotoPage", page))
 end
 
+-- Fork (WebDAV): who reads this book and how far along each device is.
+function ReadestSync:showDevices()
+    if not (self:webdavOn() and self.ui and self.ui.document) then return end
+    local book_hash, meta_hash = self:getBookIdentifiers()
+    if not book_hash or not meta_hash then return end
+    local client = self:progressClient(true)
+    if not client then return end
+    local document = self.ui.document
+    client:listDevices({ book = book_hash, meta_hash = meta_hash }, function(ok, devices)
+        if self.ui.document ~= document then return end
+        if not ok then
+            UIManager:show(InfoMessage:new{ text = _("Could not load the devices"), timeout = 3 })
+            return
+        end
+        if #devices == 0 then
+            UIManager:show(InfoMessage:new{ text = _("No devices have reported yet"), timeout = 3 })
+            return
+        end
+        local rows = {}
+        for _i, device in ipairs(devices) do
+            local name = SyncChoice.label(device.deviceName, _("Unnamed device"))
+            if device.deviceId == self.settings.webdav_device_id then
+                name = name .. " (" .. _("This device") .. ")"
+            end
+            rows[#rows + 1] = {
+                name,
+                T(_("%1%  %2"), math.floor(device.fraction * 100 + 0.5),
+                    os.date("%Y-%m-%d %H:%M", math.floor(device.positionAt / 1000))),
+            }
+        end
+        UIManager:show(KeyValuePage:new{ title = _("Devices"), kv_pairs = rows })
+    end)
+end
+
 function ReadestSync:resetFurthest()
     local fraction = self:currentFraction()
     if fraction == nil then return end
@@ -1019,6 +1053,15 @@ function ReadestSync:addToMainMenu(menu_items)
                 end,
                 callback = function()
                     self:goToFurthest()
+                end,
+            },
+            {
+                text = _("Devices"),
+                enabled_func = function()
+                    return self:webdavOn() and self.ui.document ~= nil
+                end,
+                callback = function()
+                    self:showDevices()
                 end,
             },
             {

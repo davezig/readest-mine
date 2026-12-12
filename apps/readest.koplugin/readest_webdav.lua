@@ -275,6 +275,97 @@ function WebDav:pushConfig(book_hash, meta_hash, config, device_id)
     return "written"
 end
 
+-- Fork: this device's own record for the book, under books/<hash>/devices/.
+-- Each device writes only its own file, so devices never overwrite each other,
+-- and any device can list them all (see pullDevices). Nothing is written for a
+-- book whose page was never turned (position clock 0).
+function WebDav:pushDeviceRecord(book_hash, config, device_id)
+    local progress = config.progress
+    local clock = tonumber(config.updatedAt) or 0
+    local page = type(progress) == "table" and tonumber(progress[1])
+    local total = type(progress) == "table" and tonumber(progress[2])
+    if not (device_id and page and total and total > 0 and clock > 0) then return false end
+    local record = {
+        schemaVersion = 1,
+        deviceId = device_id,
+        deviceName = config.deviceName,
+        fraction = math.min(1, math.max(0, page / total)),
+        progress = { page, total },
+        positionAt = clock,
+    }
+    self:put(self:path("books", book_hash, "devices", device_id .. ".json"),
+        json.encode(record), { "books", book_hash, "devices" })
+    return true
+end
+
+-- Hashes of this book's paired copies (same metadata and content fingerprint).
+function WebDav:readPairedHashes(book_hash, meta_hash, fingerprint)
+    local hashes = {}
+    if not (isHash(meta_hash) and fingerprint) then return hashes end
+    local ok, names = pcall(self.list, self, self:path("pairs", meta_hash))
+    if not ok then
+        if type(names) == "table" and names.auth then error(names, 0) end
+        return hashes
+    end
+    for _, name in ipairs(names) do
+        local other = name:match("^(.+)%.json$")
+        if isHash(other) and other ~= book_hash then
+            local read_ok, valid = pcall(function()
+                local pair = self:getJson(self:path("pairs", meta_hash, name))
+                return pair and pair.schemaVersion == 1 and pair.bookHash == other
+                    and pair.metaHash == meta_hash and pair.contentFingerprint == fingerprint
+            end)
+            if read_ok and valid then
+                hashes[#hashes + 1] = other
+            elseif not read_ok and type(valid) == "table" and valid.auth then
+                error(valid, 0)
+            end
+        end
+    end
+    return hashes
+end
+
+-- Every device that reads this book, and its paired copies: one row per
+-- device (its latest reading), the most recently read first. Best effort:
+-- a file or folder that can't be read is skipped.
+function WebDav:pullDevices(book_hash, meta_hash, fingerprint)
+    local hashes = { book_hash }
+    for _, other in ipairs(self:readPairedHashes(book_hash, meta_hash, fingerprint)) do
+        hashes[#hashes + 1] = other
+    end
+    local latest = {}
+    for _, hash in ipairs(hashes) do
+        local ok, names = pcall(self.list, self, self:path("books", hash, "devices"))
+        if not ok then
+            if type(names) == "table" and names.auth then error(names, 0) end
+            names = {}
+        end
+        for _, name in ipairs(names) do
+            local id = name:match("^([%w_%-]+)%.json$")
+            if id then
+                local read_ok, record = pcall(self.getJson, self, self:path("books", hash, "devices", name))
+                if not read_ok and type(record) == "table" and record.auth then error(record, 0) end
+                if read_ok and type(record) == "table" and record.schemaVersion == 1
+                        and type(record.deviceId) == "string" and record.deviceId:match("^[%w_%-]+$")
+                        and type(record.fraction) == "number" and record.fraction >= 0 and record.fraction <= 1
+                        and type(record.positionAt) == "number" then
+                    local known = latest[record.deviceId]
+                    if not known or record.positionAt > known.positionAt then
+                        latest[record.deviceId] = record
+                    end
+                end
+            end
+        end
+    end
+    local devices = {}
+    for _, record in pairs(latest) do devices[#devices + 1] = record end
+    table.sort(devices, function(a, b)
+        if a.positionAt ~= b.positionAt then return a.positionAt > b.positionAt end
+        return a.deviceId < b.deviceId
+    end)
+    return devices
+end
+
 -- Publish this copy's pointer so paired copies (on Readest or KOReader) can
 -- find it. Same format as the app's buildPairEntry.
 function WebDav:pushPairEntry(book_hash, meta_hash, fingerprint)
