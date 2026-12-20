@@ -11,8 +11,8 @@ import { saveViewSettings } from '@/helpers/settings';
 import Slider from '@/components/Slider';
 
 const FONT_SIZE_LIMITS = {
-  MIN: 8,
-  MAX: 30,
+  MIN: 12,
+  MAX: 48,
   DEFAULT: 16,
 } as const;
 
