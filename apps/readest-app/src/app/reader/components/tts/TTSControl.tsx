@@ -165,6 +165,7 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets }) => {
           onGetActiveIndex={tts.handleGetLyricActiveIndex}
           onGetLyricPage={tts.handleGetLyricPage}
           onPlayFromLyric={tts.handlePlayFromLyric}
+          onResyncNarration={tts.handleResyncNarration}
           downloads={downloads}
           activeSectionIndex={activeSectionIndex}
         />

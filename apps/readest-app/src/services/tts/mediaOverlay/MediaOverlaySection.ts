@@ -211,6 +211,26 @@ export class MediaOverlaySection {
   }
 }
 
+// Index of the par whose clip `seconds` of `audioHref` falls in, or the one
+// just before it when the playhead sits in the silence between two clips.
+// -1 when this section has no clip of that file around that time (it belongs
+// to another section).
+export const narrationParIndexAt = (
+  section: MediaOverlaySection,
+  audioHref: string,
+  seconds: number,
+): number => {
+  let last = -1;
+  for (let i = 0; i < section.pars.length; i++) {
+    const par = section.pars[i]!;
+    if (par.audioHref !== audioHref) continue;
+    if (par.clipBegin > seconds) return last;
+    if (seconds < par.clipEnd) return i;
+    last = i;
+  }
+  return -1;
+};
+
 export const loadMediaOverlaySection = async (
   book: BookDoc,
   sectionIndex: number,

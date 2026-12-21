@@ -113,6 +113,26 @@ describe('MediaOverlayClient on Android Tauri', () => {
     expect(controlCalls.filter((call) => call['action'] === 'load')).toHaveLength(1);
   });
 
+  test('reads the recording position from the player itself, including a file it rolled into', async () => {
+    await setup();
+    const utterance = client.speak(section.ssmlForBlock(0)!, new AbortController().signal);
+    await utterance.next();
+    await client.preloadSection({
+      pars: [{ audioHref: 'next.m4b' }],
+    } as unknown as MediaOverlaySection);
+    // The player played on into the queued file while the WebView slept.
+    vi.mocked(invoke).mockImplementation(async (command: string) =>
+      command === 'plugin:native-tts|playout_position'
+        ? ({ session: 11, index: 1, positionMs: 4200, playing: true } as unknown)
+        : (undefined as unknown),
+    );
+
+    const clock = await client.getNarrationClock();
+
+    expect(clock?.audioHref).toBe('next.m4b');
+    expect(clock?.seconds).toBeCloseTo(4.2, 1);
+  });
+
   test('streams a paired audiobook from its native path without buffering it', async () => {
     await setup();
     const utterance = client.speak(section.ssmlForBlock(0)!, new AbortController().signal);

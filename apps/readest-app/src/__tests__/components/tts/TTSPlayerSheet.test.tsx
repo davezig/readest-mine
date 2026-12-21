@@ -172,6 +172,7 @@ const makeProps = (overrides: Record<string, unknown> = {}) => ({
   onGetActiveIndex: vi.fn().mockReturnValue(-1),
   onGetLyricPage: vi.fn().mockResolvedValue(null),
   onPlayFromLyric: vi.fn().mockResolvedValue(undefined),
+  onResyncNarration: vi.fn().mockResolvedValue(undefined),
   downloads: {
     supported: false,
     chapters: [],
@@ -528,6 +529,38 @@ describe('TTSPlayerSheet', () => {
     await waitFor(() => expect(screen.getByText('Down the rabbit hole.')).toBeTruthy());
     // The artwork steps aside into a thumbnail so the transcript gets the room.
     expect(container.querySelector('img')?.className).toContain('h-12');
+  });
+
+  test('recorded narration offers a button that syncs the text to the audio', async () => {
+    const onResyncNarration = vi.fn().mockResolvedValue(undefined);
+    const lyrics = { sectionIndex: 0, lines: ['Down the rabbit hole.'] };
+    render(
+      <TTSPlayerSheet
+        {...makeProps({
+          supportsLyrics: true,
+          onGetLyrics: vi.fn().mockResolvedValue(lyrics),
+          onGetVoiceId: vi.fn().mockReturnValue('media-overlay'),
+          onResyncNarration,
+        })}
+      />,
+    );
+    await waitFor(() => screen.getByText('Down the rabbit hole.'));
+
+    fireEvent.click(screen.getByRole('button', { name: 'Sync Text to Audio' }));
+
+    expect(onResyncNarration).toHaveBeenCalledOnce();
+  });
+
+  test('a synthetic voice has no sync button, having no recording to sync to', async () => {
+    const lyrics = { sectionIndex: 0, lines: ['Down the rabbit hole.'] };
+    render(
+      <TTSPlayerSheet
+        {...makeProps({ supportsLyrics: true, onGetLyrics: vi.fn().mockResolvedValue(lyrics) })}
+      />,
+    );
+    await waitFor(() => screen.getByText('Down the rabbit hole.'));
+
+    expect(screen.queryByRole('button', { name: 'Sync Text to Audio' })).toBeNull();
   });
 
   test('A−/A+ step the lyric font size and the choice is kept', async () => {

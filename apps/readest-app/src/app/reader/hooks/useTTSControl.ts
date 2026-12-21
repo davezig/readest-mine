@@ -1271,6 +1271,33 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
     await ttsController.seekToLyric(index);
   }, []);
 
+  // The player's sync button, and the screen coming back on during narration:
+  // put the text on what the recording is playing, and the page with it.
+  // Following is switched off whenever the page loses the highlight, which the
+  // screen being off is enough to cause, so it is switched back on here.
+  const handleResyncNarration = useCallback(async () => {
+    const ttsController = ttsControllerRef.current;
+    if (!ttsController?.narrationActive) return;
+    followingTTSLocationRef.current = true;
+    setShowBackToCurrentTTSLocation(false);
+    await ttsController.resyncToNarration();
+    const view = getView(bookKey);
+    const cfi = ttsController.getCurrentPlaybackCfi() ?? getViewSettings(bookKey)?.ttsLocation;
+    if (view && cfi) view.renderer.goTo?.(view.resolveNavigation(cfi));
+  }, [bookKey, getView, getViewSettings]);
+
+  useEffect(() => {
+    const handleVisibilityChange = () => {
+      if (document.visibilityState !== 'visible') return;
+      const ttsController = ttsControllerRef.current;
+      if (ttsController?.narrationActive && ttsController.state === 'playing') {
+        void handleResyncNarration();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', handleVisibilityChange);
+  }, [handleResyncNarration]);
+
   // Stable handle for the download/chapters surface (reads the cache and
   // drives headless pre-synthesis off the playback path). MUST be memoized:
   // an inline arrow here changes identity every render, which would cascade
@@ -1507,6 +1534,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
     handleGetLyricActiveIndex,
     handleGetLyricPage,
     handlePlayFromLyric,
+    handleResyncNarration,
     audioTransport,
     supportsLyrics,
     buffering,

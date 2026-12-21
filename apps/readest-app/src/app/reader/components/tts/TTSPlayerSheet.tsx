@@ -16,6 +16,7 @@ import {
   MdSearch,
   MdSkipNext,
   MdSkipPrevious,
+  MdSync,
   MdTextDecrease,
   MdTextIncrease,
 } from 'react-icons/md';
@@ -129,6 +130,8 @@ type TTSPlayerSheetProps = {
   onGetActiveIndex: () => number;
   onGetLyricPage: (index: number) => Promise<PageInfo | null>;
   onPlayFromLyric: (index: number) => Promise<void>;
+  // Recorded narration: move the text back to what the recording is playing.
+  onResyncNarration: () => Promise<void>;
   downloads: UseTTSDownloadsResult;
   activeSectionIndex: number | null;
 };
@@ -174,6 +177,7 @@ const TTSPlayerSheet = ({
   onGetActiveIndex,
   onGetLyricPage,
   onPlayFromLyric,
+  onResyncNarration,
   downloads,
   activeSectionIndex,
 }: TTSPlayerSheetProps) => {
@@ -287,6 +291,14 @@ const TTSPlayerSheet = ({
     group.voices.some((voice) => voice.id === MEDIA_OVERLAY_VOICE_ID),
   );
   const isNarrating = selectedVoice === MEDIA_OVERLAY_VOICE_ID;
+  const [resyncing, setResyncing] = useState(false);
+  const handleResync = () => {
+    if (resyncing) return;
+    setResyncing(true);
+    onResyncNarration()
+      .catch(() => undefined)
+      .finally(() => setResyncing(false));
+  };
 
   // Fresh open: land on the main view with current rate/voice.
   useEffect(() => {
@@ -557,6 +569,19 @@ const TTSPlayerSheet = ({
             {showLyrics && (
               // sm:me-8 clears the desktop close button in the box's top-end corner.
               <div className='flex shrink-0 items-center self-end sm:me-8'>
+                {isNarrating && (
+                  <button
+                    type='button'
+                    aria-label={_('Sync Text to Audio')}
+                    title={_('Sync Text to Audio')}
+                    aria-busy={resyncing}
+                    disabled={resyncing}
+                    onClick={handleResync}
+                    className='text-base-content/70 hover:text-base-content disabled:text-base-content/25 flex items-end px-1.5 pt-2 leading-none'
+                  >
+                    <MdSync size={iconSize18} className={clsx(resyncing && 'animate-spin')} />
+                  </button>
+                )}
                 {(
                   [
                     [-1, _('Decrease font size'), MdTextDecrease],

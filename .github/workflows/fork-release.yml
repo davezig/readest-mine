@@ -1,5 +1,6 @@
 # Fork release: builds only the arm64 Android APK and the KOReader plugin zip,
-# then publishes them as a GitHub release. Manual trigger only.
+# then publishes them as a GitHub release. Manual trigger only. Untick
+# "publish" for a test build: the files stay on the run page, unreleased.
 #
 # Version: <upstream package.json version>.<run number>, e.g. 0.12.26.57. All
 # numbers, because Obtainium/ObtainX keep only the numeric part of a version:
@@ -11,6 +12,11 @@ name: Fork release
 
 on:
   workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Publish a GitHub release (off: build only, files stay on the run page)'
+        type: boolean
+        default: true
 
 permissions: read-all
 
@@ -153,6 +159,7 @@ jobs:
           if-no-files-found: error
 
   release:
+    if: ${{ inputs.publish }}
     needs: [version, build-android, build-koreader-plugin]
     runs-on: ubuntu-latest
     permissions:

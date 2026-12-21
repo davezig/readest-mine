@@ -166,6 +166,14 @@ Two behaviours worth knowing:
   loop at mark boundaries, and a recording's marks are whatever the publisher
   timed, so word-level SMIL pauses after every word. Paired audiobooks, whose
   marks are whole chapters, hide both controls.
+- **Sync Text to Audio puts the text back on the recording.** On Android the
+  recording plays natively while the WebView, which moves the highlight, can
+  be throttled or suspended with the screen off, so the two can part. The sync
+  button beside A−/A+ in the player reads the player's own position, finds the
+  clip it is in (in this section or the next narrated one), restarts the marks
+  there without moving the audio, and turns page-following back on. The same
+  check runs on every resume and whenever the app becomes visible while
+  narrating.
 - **Unnarrated sections are skipped.** Publishers routinely leave front matter,
   indexes and notes out of the recording. Playback steps over those sections
   rather than stalling on silence; starting Read Aloud in unnarrated front

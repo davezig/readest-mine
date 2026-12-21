@@ -778,3 +778,76 @@ describe('unnarrated sections', () => {
     expect(view.book.sections[1]!.createDocument).toHaveBeenCalled();
   });
 });
+
+describe('resync to the recording', () => {
+  // Text ids s1/s2 again, but recorded in a file of its own, as the next
+  // chapter of a Storyteller book is.
+  const SMIL2 = `<smil xmlns="http://www.w3.org/ns/SMIL"><body>${
+    par('s1', 0, 3).replace('ch.mp3', 'ch2.mp3') + par('s2', 3, 7).replace('ch.mp3', 'ch2.mp3')
+  }</body></smil>`;
+
+  const setup = async (overlays: boolean[]) => {
+    const view = makeView(overlays);
+    if (overlays.length > 1) {
+      view.book.sections![1]!.mediaOverlay = { href: 'OEBPS/ch2.smil', id: 'smil1' };
+      (view.book as { loadText: unknown }).loadText = vi.fn(async (href: string) =>
+        href === 'OEBPS/ch2.smil' ? SMIL2 : SMIL,
+      );
+    }
+    const controller = new TTSController(null, view);
+    const client = controller.ttsMediaOverlayClient;
+    const setSection = vi.spyOn(client, 'setSection');
+    await controller.init();
+    await controller.initViewTTS(0);
+    await controller.ensureTimeline();
+    controller.dispatchSpeakMark({ offset: 0, name: '0', text: 'First', language: 'en' });
+    const audioHref = setSection.mock.calls[0]![0]!.pars[0]!.audioHref;
+    const clockAt = (href: string, seconds: number) =>
+      vi.spyOn(client, 'getNarrationClock').mockResolvedValue({ audioHref: href, seconds });
+    return { controller, client, audioHref, clockAt };
+  };
+
+  test('moves the text to the clip the recording is in', async () => {
+    const { controller, audioHref, clockAt } = await setup([true]);
+    clockAt(audioHref, 4.5);
+
+    expect(await controller.resyncToNarration()).toBe('synced');
+    expect(controller.getCurrentLyricIndex()).toBe(1);
+  });
+
+  test('leaves the text alone when it already matches the recording', async () => {
+    const { controller, client, audioHref, clockAt } = await setup([true]);
+    clockAt(audioHref, 1);
+    const stop = vi.spyOn(client, 'stop');
+
+    expect(await controller.resyncToNarration()).toBe('in-sync');
+    expect(stop).not.toHaveBeenCalled();
+    expect(controller.getCurrentLyricIndex()).toBe(0);
+  });
+
+  test('follows the recording into the next chapter it rolled into', async () => {
+    const { controller, audioHref, clockAt } = await setup([true, true]);
+    clockAt(audioHref.replace('ch.mp3', 'ch2.mp3'), 5);
+
+    expect(await controller.resyncToNarration()).toBe('synced');
+    expect(controller.getSectionIndex()).toBe(1);
+    expect(controller.getCurrentLyricIndex()).toBe(1);
+  });
+
+  test('does nothing for a recording position no nearby chapter plays', async () => {
+    const { controller, clockAt } = await setup([true]);
+    clockAt('OEBPS/elsewhere.mp3', 5);
+
+    expect(await controller.resyncToNarration()).toBe('unavailable');
+    expect(controller.getCurrentLyricIndex()).toBe(0);
+  });
+
+  test('resuming narration checks the text against the recording', async () => {
+    const { controller } = await setup([true]);
+    const resync = vi.spyOn(controller, 'resyncToNarration').mockResolvedValue('in-sync');
+
+    await controller.resume();
+
+    expect(resync).toHaveBeenCalledOnce();
+  });
+});

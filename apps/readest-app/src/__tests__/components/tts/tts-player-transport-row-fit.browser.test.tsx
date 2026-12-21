@@ -100,6 +100,7 @@ const renderSheet = (width: number, iconScale: number, audioTransport = false) =
       onGetActiveIndex={vi.fn().mockReturnValue(-1)}
       onGetLyricPage={vi.fn().mockResolvedValue(null)}
       onPlayFromLyric={vi.fn().mockResolvedValue(undefined)}
+      onResyncNarration={vi.fn().mockResolvedValue(undefined)}
       downloads={{
         supported: false,
         chapters: [],

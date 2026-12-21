@@ -54,6 +54,7 @@ import {
   MediaOverlaySection,
   MediaOverlayTTS,
   MEDIA_OVERLAY_VOICE_ID,
+  narrationParIndexAt,
 } from './mediaOverlay';
 import {
   adjacentAudioChapter,
@@ -285,6 +286,7 @@ export class TTSController extends EventTarget {
   // Narration index for the current section, present only while playing the
   // book's own recording.
   #mediaOverlaySection: MediaOverlaySection | null = null;
+  #resyncing = false;
   #useNarration = true;
   #pairedAudiobook: PairedAudiobook | null = null;
 
@@ -1307,6 +1309,61 @@ export class TTSController extends EventTarget {
     await this.#resumeAt({ index, withinMediaSec: 0 }, sentence.range, true);
   }
 
+  // Put the text back on what the recording is playing. The marks are moved
+  // by a JS loop polling the player's clock, and on Android the player keeps
+  // going while that loop is throttled or suspended (screen off, app in the
+  // background), so after enough pausing and resuming the two can part. The
+  // player is the truth: find the clip it is in, in this section or the next
+  // narrated one (the native player rolls into it on its own), and restart the
+  // marks there. The audio is never moved: the client joins the recording
+  // where it is because the playhead already sits inside that clip.
+  // Resolves 'synced' when the marks moved, 'in-sync' when they were already
+  // right, and 'unavailable' when there is no recording position to go by.
+  async resyncToNarration(): Promise<'synced' | 'in-sync' | 'unavailable'> {
+    if (!this.narrationActive || this.#resyncing) return 'unavailable';
+    this.#resyncing = true;
+    try {
+      await this.initViewTTS();
+      const clock = await this.ttsMediaOverlayClient.getNarrationClock();
+      if (!clock) return 'unavailable';
+      const isPlaying = this.state === 'playing';
+      let index = this.#mediaOverlaySection
+        ? narrationParIndexAt(this.#mediaOverlaySection, clock.audioHref, clock.seconds)
+        : -1;
+      if (index < 0) {
+        const next = this.#findNarratedSection(this.view.book, this.#ttsSectionIndex + 1, 1);
+        const narration = await this.#nextNarration();
+        if (next < 0 || !narration) return 'unavailable';
+        if (narrationParIndexAt(narration, clock.audioHref, clock.seconds) < 0) {
+          return 'unavailable';
+        }
+        await this.stop(isPlaying);
+        if (!isPlaying) this.state = 'forward-paused';
+        if (!(await this.#initTTSForSection(next)) || !this.#mediaOverlaySection) {
+          return 'unavailable';
+        }
+        index = narrationParIndexAt(this.#mediaOverlaySection, clock.audioHref, clock.seconds);
+        if (index < 0) return 'unavailable';
+      }
+      const timeline = await this.ensureTimeline();
+      const sentence = timeline?.sentenceAt(index);
+      const par = this.#mediaOverlaySection?.pars[index];
+      if (!sentence || !par) return 'unavailable';
+      if (index === this.getCurrentLyricIndex()) return 'in-sync';
+      // Read again: the awaits above can outlast a pause or a play.
+      const playing = this.state === 'playing';
+      await this.stop(playing);
+      if (!playing) this.state = 'forward-paused';
+      // Only a chapter-timed recording (paired audiobook) is placed by this
+      // offset; a sentence-timed one joins the clip where the playhead is.
+      const withinMediaSec = Math.max(clock.seconds - par.clipBegin, 0);
+      await this.#resumeAt({ index, withinMediaSec }, sentence.range, playing);
+      return 'synced';
+    } finally {
+      this.#resyncing = false;
+    }
+  }
+
   // Where a lyric line sits in the book, for the page readout on the seek row.
   // Resolved through the same CFI -> location machinery the footer uses, so the
   // number the reader sees while dragging matches the one they left behind.
@@ -2318,6 +2375,9 @@ export class TTSController extends EventTarget {
     this.state = 'playing';
     this.#syncAudioKeepAlive();
     await this.ttsClient.resume().catch((e) => this.error(e));
+    // A pause is where the text most often lost the recording: catch it up
+    // as playback restarts rather than leaving it to the mark loop.
+    if (this.narrationActive) void this.resyncToNarration().catch((e) => this.error(e));
   }
 
   #withdrawPreloads() {

@@ -845,6 +845,20 @@ export class MediaOverlayClient implements TTSClient {
     return Math.min(Math.max(position, 0), clipEnd - clipBegin);
   }
 
+  // Where the recording is right now, read from the player rather than from
+  // the mark cursor, which can fall behind it (see speak()). The native player
+  // is asked directly, so a file it rolled into while the WebView slept counts.
+  async getNarrationClock(): Promise<{ audioHref: string; seconds: number } | null> {
+    const audio = this.#audio;
+    if (!audio || !this.#audioHref) return null;
+    if (this.#player && audio === this.#player) {
+      await this.#player.sync().catch(() => undefined);
+      const href = this.#player.href;
+      return href ? { audioHref: href, seconds: this.#player.currentTime } : null;
+    }
+    return { audioHref: this.#audioHref, seconds: audio.currentTime };
+  }
+
   getChunkProgress(): number | null {
     if (!this.#audio || !this.#currentPar) return null;
     const { clipBegin, clipEnd } = this.#currentPar;
