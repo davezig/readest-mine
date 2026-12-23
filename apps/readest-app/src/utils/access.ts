@@ -209,23 +209,33 @@ export const getDeviceLimit = (token: string): number | null =>
     ? null
     : FREE_PLAN_DEVICE_LIMIT;
 
-/**
- * Custom translators (the user's own OpenAI-compatible LLM or DeepL key) are a
- * premium feature. Requests go straight from the device, so this is a
- * client-side gate, like the TTS cache. It reads the session token directly so
- * a reader window never sees a premium user as free while the plan loads.
- */
-export const isCustomTranslatorAllowed = (token: string | null | undefined): boolean =>
+const isCustomEndpointInPlan = (token: string | null | undefined): boolean =>
   token
     ? isCustomizationAllowed(getUserProfilePlan(token), getCustomizationPurchased(token))
     : isSelfHosted();
 
 /**
- * Custom TTS services (the user's own OpenAI-compatible speech endpoint) are
- * premium on the same terms as custom translators: requests go straight from
- * the device, so this is a client-side gate.
+ * Master switch for the custom translator paywall, mirroring
+ * {@link CLOUD_SYNC_REQUIRES_PREMIUM}. It also covers what runs on a custom
+ * translator: Context Dictionary, X-Ray and vocabulary AI hints. OFF ungates
+ * every plan, signed in or not.
  */
-export const isCustomTTSAllowed = isCustomTranslatorAllowed;
+export const CUSTOM_TRANSLATOR_REQUIRES_PREMIUM = false;
+
+/**
+ * Custom translators (the user's own OpenAI-compatible LLM or DeepL key).
+ * Requests go straight from the device, so this is a client-side gate, like
+ * the TTS cache. It reads the session token directly so a reader window never
+ * sees a premium user as free while the plan loads.
+ */
+export const isCustomTranslatorAllowed = (token: string | null | undefined): boolean =>
+  !CUSTOM_TRANSLATOR_REQUIRES_PREMIUM || isCustomEndpointInPlan(token);
+
+/**
+ * Custom TTS services (the user's own OpenAI-compatible speech endpoint) are
+ * premium: requests go straight from the device, so this is a client-side gate.
+ */
+export const isCustomTTSAllowed = isCustomEndpointInPlan;
 
 export const STORAGE_QUOTA_GRACE_BYTES = 10 * 1024 * 1024; // 10 MB grace
 
