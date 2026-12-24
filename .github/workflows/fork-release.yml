@@ -1,6 +1,7 @@
 # Fork release: builds only the arm64 Android APK and the KOReader plugin zip,
 # then publishes them as a GitHub release. Manual trigger only. Untick
 # "publish" for a test build: the files stay on the run page, unreleased.
+# Release notes come from FORK_CHANGELOG.md: the entries added since the last release.
 #
 # Version: <upstream package.json version>.<run number>, e.g. 0.12.26.57. All
 # numbers, because Obtainium/ObtainX keep only the numeric part of a version:
@@ -168,6 +169,7 @@ jobs:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       FORK_VERSION_NAME: ${{ needs.version.outputs.version }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: '*'
@@ -176,8 +178,15 @@ jobs:
       - name: publish release
         run: |
           tag="v${FORK_VERSION_NAME}"
+          # Notes: the FORK_CHANGELOG.md entries the previous release did not have.
+          previous=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          gh api "repos/$GITHUB_REPOSITORY/contents/FORK_CHANGELOG.md?ref=$previous" \
+            -H 'Accept: application/vnd.github.raw' > previous.md || : > previous.md
+          node apps/readest-app/scripts/fork-release-notes.mjs FORK_CHANGELOG.md previous.md > notes.md
+          printf '\n---\nFork build of readest/readest, arm64 APK and KOReader plugin. Built from commit %s.\n' \
+            "$GITHUB_SHA" >> notes.md
           gh release create "$tag" assets/* \
             --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" \
             --title "Readest ${FORK_VERSION_NAME}" \
-            --notes "Fork build of readest/readest, arm64 APK and KOReader plugin. Built from commit ${GITHUB_SHA}."
+            --notes-file notes.md

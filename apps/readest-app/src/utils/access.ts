@@ -99,7 +99,7 @@ export const isTTSCacheInPlan = (plan: UserPlan, customizationPurchased: boolean
  * automatic playback cache (audio kept as the user listens) is unaffected —
  * only the explicit download UI is gated.
  */
-export const TTS_CACHE_REQUIRES_PREMIUM = true;
+export const TTS_CACHE_REQUIRES_PREMIUM = false;
 
 export const isTTSCacheAllowed = (plan: UserPlan, customizationPurchased: boolean): boolean =>
   !TTS_CACHE_REQUIRES_PREMIUM || isTTSCacheInPlan(plan, customizationPurchased);
@@ -118,7 +118,7 @@ export const isAbsOfflineInPlan = (plan: UserPlan, customizationPurchased: boole
  * Master switch for the offline-download paywall, mirroring
  * {@link TTS_CACHE_REQUIRES_PREMIUM}. Flipping it off ungates every plan.
  */
-export const ABS_OFFLINE_REQUIRES_PREMIUM = true;
+export const ABS_OFFLINE_REQUIRES_PREMIUM = false;
 
 export const isAbsOfflineAllowed = (plan: UserPlan, customizationPurchased: boolean): boolean =>
   !ABS_OFFLINE_REQUIRES_PREMIUM || isAbsOfflineInPlan(plan, customizationPurchased);
@@ -129,7 +129,7 @@ export const isAbsOfflineAllowed = (plan: UserPlan, customizationPurchased: bool
  * CSV export stays free. Client-side gate, like the TTS cache. Flipping it off
  * ungates every plan.
  */
-export const ANKI_REQUIRES_PREMIUM = true;
+export const ANKI_REQUIRES_PREMIUM = false;
 
 export const isAnkiAllowed = (plan: UserPlan, customizationPurchased: boolean): boolean =>
   !ANKI_REQUIRES_PREMIUM || isCustomizationAllowed(plan, customizationPurchased);
@@ -154,7 +154,7 @@ export const isNearbyPairingInPlan = (plan: UserPlan, customizationPurchased: bo
  * Flipping it off ungates every plan. Existing pairing records always
  * persist; only the auto-accept behavior is gated.
  */
-export const NEARBY_PAIRING_REQUIRES_PREMIUM = true;
+export const NEARBY_PAIRING_REQUIRES_PREMIUM = false;
 
 export const isNearbyPairingAllowed = (plan: UserPlan, customizationPurchased: boolean): boolean =>
   !NEARBY_PAIRING_REQUIRES_PREMIUM || isNearbyPairingInPlan(plan, customizationPurchased);
@@ -232,10 +232,17 @@ export const isCustomTranslatorAllowed = (token: string | null | undefined): boo
   !CUSTOM_TRANSLATOR_REQUIRES_PREMIUM || isCustomEndpointInPlan(token);
 
 /**
- * Custom TTS services (the user's own OpenAI-compatible speech endpoint) are
- * premium: requests go straight from the device, so this is a client-side gate.
+ * Master switch for the custom TTS paywall, mirroring
+ * {@link CLOUD_SYNC_REQUIRES_PREMIUM}. OFF ungates every plan, signed in or not.
  */
-export const isCustomTTSAllowed = isCustomEndpointInPlan;
+export const CUSTOM_TTS_REQUIRES_PREMIUM = false;
+
+/**
+ * Custom TTS services (the user's own OpenAI-compatible speech endpoint).
+ * Requests go straight from the device, so this is a client-side gate.
+ */
+export const isCustomTTSAllowed = (token: string | null | undefined): boolean =>
+  !CUSTOM_TTS_REQUIRES_PREMIUM || isCustomEndpointInPlan(token);
 
 export const STORAGE_QUOTA_GRACE_BYTES = 10 * 1024 * 1024; // 10 MB grace
 
