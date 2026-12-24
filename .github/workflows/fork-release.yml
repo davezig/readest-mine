@@ -183,8 +183,8 @@ jobs:
           gh api "repos/$GITHUB_REPOSITORY/contents/FORK_CHANGELOG.md?ref=$previous" \
             -H 'Accept: application/vnd.github.raw' > previous.md || : > previous.md
           node apps/readest-app/scripts/fork-release-notes.mjs FORK_CHANGELOG.md previous.md > notes.md
-          printf '\n---\nFork build of readest/readest, arm64 APK and KOReader plugin. Built from commit %s.\n' \
-            "$GITHUB_SHA" >> notes.md
+          printf '\n---\n[All versions](%s)\n\nFork build of readest/readest, arm64 APK and KOReader plugin. Built from commit %s.\n' \
+            "https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/FORK_CHANGELOG.md" "$GITHUB_SHA" >> notes.md
           gh release create "$tag" assets/* \
             --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" \
