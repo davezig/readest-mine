@@ -23,6 +23,7 @@ import {
   CommandCategory,
 } from '@/services/commandRegistry';
 import useShortcuts from '@/hooks/useShortcuts';
+import { useEinkRefreshSupported } from '@/hooks/useEinkRefreshSupported';
 
 interface CommandPaletteContextValue {
   isOpen: boolean;
@@ -62,6 +63,10 @@ export const CommandPaletteProvider: React.FC<CommandPaletteProviderProps> = ({ 
   const [query, setQuery] = useState('');
 
   const isDesktop = isTauriAppPlatform() && !appService?.isMobile;
+  const isMobile = !!appService?.isMobile;
+  const isMobileApp = !!appService?.isMobileApp;
+  const isAndroidApp = !!appService?.isAndroidApp;
+  const hasEinkRefresh = useEinkRefreshSupported(isOpen);
 
   // action handlers
   const toggleTheme = useCallback(() => {
@@ -120,24 +125,32 @@ export const CommandPaletteProvider: React.FC<CommandPaletteProviderProps> = ({ 
     [setSettingsDialogOpen, setActiveSettingsItemId],
   );
 
-  // build command registry
+  // build command registry, only while the palette is open: it is closed nearly always, and the
+  // list costs ~140 ms on an e-ink reader at each launch and each language or settings change
   const commandItems = useMemo(
     () =>
-      buildCommandRegistry({
-        _,
-        openSettingsPanel,
-        toggleTheme,
-        toggleFullscreen,
-        toggleAlwaysOnTop,
-        toggleScreenWakeLock,
-        reloadPage,
-        toggleOpenLastBooks,
-        showAbout,
-        toggleTelemetry,
-        isDesktop,
-      }),
+      isOpen
+        ? buildCommandRegistry({
+            _,
+            openSettingsPanel,
+            toggleTheme,
+            toggleFullscreen,
+            toggleAlwaysOnTop,
+            toggleScreenWakeLock,
+            reloadPage,
+            toggleOpenLastBooks,
+            showAbout,
+            toggleTelemetry,
+            isDesktop,
+            isMobile,
+            isMobileApp,
+            isAndroidApp,
+            hasEinkRefresh,
+          })
+        : [],
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [
+      isOpen,
       _,
       openSettingsPanel,
       toggleTheme,
@@ -149,6 +162,10 @@ export const CommandPaletteProvider: React.FC<CommandPaletteProviderProps> = ({ 
       showAbout,
       toggleTelemetry,
       isDesktop,
+      isMobile,
+      isMobileApp,
+      isAndroidApp,
+      hasEinkRefresh,
     ],
   );
 

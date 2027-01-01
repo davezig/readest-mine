@@ -16,22 +16,28 @@ const useBooksManager = () => {
   const searchParams = useSearchParams();
   const _ = useTranslation();
   const { envConfig } = useEnv();
-  const { bookKeys } = useReaderStore();
-  const { setBookKeys, initViewState } = useReaderStore();
-  const { sideBarBookKey, setSideBarBookKey } = useSidebarStore();
-  const [shouldUpdateSearchParams, setShouldUpdateSearchParams] = useState(false);
-  const { setParallel } = useParallelViewStore();
+  const bookKeys = useReaderStore((s) => s.bookKeys);
+  const setBookKeys = useReaderStore((s) => s.setBookKeys);
+  const initViewState = useReaderStore((s) => s.initViewState);
+  const sideBarBookKey = useSidebarStore((s) => s.sideBarBookKey);
+  const setSideBarBookKey = useSidebarStore((s) => s.setSideBarBookKey);
+  // 'replace' when the open books were swapped out: Back must not return to them.
+  const [searchParamsUpdate, setSearchParamsUpdate] = useState<'push' | 'replace' | null>(null);
+  const setParallel = useParallelViewStore((s) => s.setParallel);
 
   useEffect(() => {
-    if (shouldUpdateSearchParams) {
+    if (searchParamsUpdate) {
       const ids = bookKeys.map((key) => key.split('-')[0]!);
       if (ids.length > 0) {
-        navigateToReader(router, ids, searchParams?.toString() || '', { scroll: false });
+        navigateToReader(router, ids, searchParams?.toString() || '', {
+          scroll: false,
+          replace: searchParamsUpdate === 'replace',
+        });
       }
-      setShouldUpdateSearchParams(false);
+      setSearchParamsUpdate(null);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [bookKeys, shouldUpdateSearchParams]);
+  }, [bookKeys, searchParamsUpdate]);
 
   // initViewState is called fire-and-forget here; it rejects when the book is
   // missing (e.g. "Book not found" after a library reload dropped the in-memory
@@ -53,14 +59,14 @@ const useBooksManager = () => {
     }
     if (isParallel) setParallel([sideBarBookKey!, newKey]);
     setSideBarBookKey(newKey);
-    setShouldUpdateSearchParams(true);
+    setSearchParamsUpdate('push');
   };
 
   // Jump the switched-in book to a deep-link cfi (#4887) once its view has
   // finished initing. The freshly-opened FoliateView first lands on the saved
   // reading position, so wait for `inited` and then goTo; mark it a preview so
   // the saved position is not overwritten. The subscription cleans itself up on
-  // success or on load failure.
+  // success, on load failure, or when the book is closed first: its view is gone.
   const goToCfiWhenReady = (bookKey: string, cfi: string) => {
     const jump = () => {
       const { getView, setPreviewMode } = useReaderStore.getState();
@@ -69,7 +75,8 @@ const useBooksManager = () => {
     };
     const ready = (state: ReturnType<typeof useReaderStore.getState>) => {
       const vs = state.viewStates[bookKey];
-      return { done: !!vs?.error || (!!vs?.inited && !!vs?.view), ok: !!vs?.inited && !!vs?.view };
+      const ok = !!vs?.inited && !!vs?.view;
+      return { done: !vs || !!vs.error || ok, ok };
     };
     const initial = ready(useReaderStore.getState());
     if (initial.done) {
@@ -93,7 +100,7 @@ const useBooksManager = () => {
     const ready = (state: ReturnType<typeof useReaderStore.getState>) => {
       const vs = state.viewStates[bookKey];
       const ok = !!vs?.inited && !!vs?.view && !!state.getProgress(bookKey);
-      return { done: !!vs?.error || ok, ok };
+      return { done: !vs || !!vs.error || ok, ok };
     };
     const initial = ready(useReaderStore.getState());
     if (initial.done) {
@@ -133,7 +140,7 @@ const useBooksManager = () => {
     initViewState(envConfig, bookHash, newKey, true).catch(handleOpenError);
     setBookKeys([newKey]);
     setSideBarBookKey(newKey);
-    setShouldUpdateSearchParams(true);
+    setSearchParamsUpdate('replace');
     if (cfi) goToCfiWhenReady(newKey, cfi);
   };
 
@@ -164,7 +171,7 @@ const useBooksManager = () => {
   const dismissBook = (bookKey: string) => {
     const updatedKeys = bookKeys.filter((key) => key !== bookKey);
     setBookKeys(updatedKeys);
-    setShouldUpdateSearchParams(true);
+    setSearchParamsUpdate('push');
   };
 
   const getNextBookKey = (bookKey: string) => {

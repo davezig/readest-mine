@@ -46,6 +46,8 @@ import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.graphics.fonts.SystemFonts
 import android.graphics.fonts.Font
+import androidx.core.graphics.Insets
+import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.app.ActivityCompat
 import androidx.core.content.FileProvider
@@ -63,6 +65,8 @@ import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.JSArray
 import app.tauri.plugin.Plugin
+import app.tauri.plugin.PluginHandle
+import app.tauri.plugin.PluginManager
 import app.tauri.plugin.Invoke
 import app.tauri.PermissionState
 import org.json.JSONArray
@@ -70,6 +74,10 @@ import java.io.*
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlinx.coroutines.*
+
+private class JpegBuffer : ByteArrayOutputStream() {
+    fun toBase64(): String = Base64.encodeToString(buf, 0, count, Base64.NO_WRAP)
+}
 
 @InvokeArg
 class AuthRequestArgs {
@@ -110,7 +118,10 @@ class InstallPackageRequestArgs {
 @InvokeArg
 class SetSystemUIVisibilityRequestArgs {
     var visible: Boolean? = false
+    var navigationBarVisible: Boolean? = false
     var darkMode: Boolean? = false
+    var launchTheme: String? = null
+    var launchReady: Boolean? = false
 }
 
 @InvokeArg
@@ -310,6 +321,16 @@ interface KeyDownInterceptor {
     fun setKeyLearnMode(enabled: Boolean)
 }
 
+/**
+ * Implemented by MainActivity to keep the WebView transparent on e-ink while
+ * the native loading placeholder is active, then stop the placeholder once the
+ * first real route has painted.
+ */
+interface LaunchPlaceholderHost {
+    fun setLaunchBackgroundColor(color: Int)
+    fun onLaunchContentReady()
+}
+
 @TauriPlugin(
   permissions = [
     Permission(strings = [Manifest.permission.MANAGE_EXTERNAL_STORAGE], alias = "manageStorage"),
@@ -320,6 +341,9 @@ class NativeBridgePlugin(private val activity: Activity): Plugin(activity) {
     private var nativePaper: NativePaperTurn? = null
     private val implementation = NativeBridge()
     private var webViewRef: WebView? = null
+    // A recreated activity still has the intent that launched the app, and one that
+    // arrives before load() is handled right away.
+    private var launchIntentHandled = false
     private val billingManager by lazy {
         BillingManager(activity)
     }
@@ -375,7 +399,7 @@ class NativeBridgePlugin(private val activity: Activity): Plugin(activity) {
     private fun hasConnectedGamepad(): Boolean {
         val inputManager = inputManager ?: return false
         return hasGamepadDevice(inputManager.inputDeviceIds) { deviceId ->
-            inputManager.getInputDevice(deviceId)?.sources
+            inputManager.getInputDevice(deviceId)?.let { it.name to it.sources }
         }
     }
 
@@ -405,9 +429,12 @@ class NativeBridgePlugin(private val activity: Activity): Plugin(activity) {
             // Releasing an unheld lock throws on some OEM builds; ignore.
         }
         multicastLock = null
+        coverScreen?.close()
+        coverScreen = null
         pluginScope.cancel()
         activity.application.unregisterActivityLifecycleCallbacks(lifecycleCallbacks)
         instance = null
+        destroyedHandle = handle
     }
 
     companion object {
@@ -425,6 +452,28 @@ class NativeBridgePlugin(private val activity: Activity): Plugin(activity) {
         private var pendingFilePickerData: Intent? = null
         private var instance: NativeBridgePlugin? = null
         fun getInstance(): NativeBridgePlugin? = instance
+        private var destroyedHandle: PluginHandle? = null
+
+        /**
+         * Tauri creates its plugins once per process, but Android can recreate
+         * the activity in it (a system font size change, #9019), and this plugin
+         * would go on working on the destroyed one. Put a new plugin in its
+         * place; Tauri loads it with the new activity's WebView. A [recreated]
+         * activity still has the intent the destroyed one handled; a new one
+         * brings its own.
+         */
+        fun replaceDestroyed(activity: Activity, recreated: Boolean) {
+            val handle = destroyedHandle ?: return
+            destroyedHandle = null
+            val plugin = NativeBridgePlugin(activity)
+            plugin.launchIntentHandled = recreated
+            // A book to open that the destroyed page hadn't taken yet.
+            val destroyed = handle.instance as NativeBridgePlugin
+            synchronized(destroyed.pendingEventsLock) {
+                plugin.pendingEvents.putAll(destroyed.pendingEvents)
+            }
+            PluginManager.load(null, handle.name, plugin, handle.config)
+        }
 
         /** Asks a running app to publish a just-configured widget's snapshot. */
         fun notifyWidgetConfigured() {
@@ -445,13 +494,27 @@ class NativeBridgePlugin(private val activity: Activity): Plugin(activity) {
     override fun load(webView: WebView) {
         instance = this
         webViewRef = webView
-        webView.setOnTouchListener { _, event -> nativePaper?.touch(event); false }
+        webView.setOnTouchListener { _, event ->
+            nativePaper?.touch(event)
+            penController.onViewTouch(event)
+            false
+        }
         super.load(webView)
+        addPageFileWriter(webView, pluginScope)
         inputManager = activity.getSystemService(Context.INPUT_SERVICE) as? InputManager
         gamepadConnected = hasConnectedGamepad()
         inputManager?.registerInputDeviceListener(gamepadInputListener, null)
         activity.application.registerActivityLifecycleCallbacks(lifecycleCallbacks)
-        handleIntent(activity.intent)
+        var buttons = Insets.NONE
+        ViewCompat.setOnApplyWindowInsetsListener(activity.findViewById(android.R.id.content)) { view, insets ->
+            val current = navigationButtonInsets()
+            if (current != buttons) {
+                buttons = current
+                triggerEvent("navigation-bar-changed", JSObject())
+            }
+            ViewCompat.onApplyWindowInsets(view, insets)
+        }
+        if (!launchIntentHandled) handleIntent(activity.intent)
         pendingFilePickerData?.let { data ->
             pendingFilePickerData = null
             emitFilePickerResult(data)
@@ -459,6 +522,8 @@ class NativeBridgePlugin(private val activity: Activity): Plugin(activity) {
     }
 
     override fun onNewIntent(intent: Intent) {
+        // Before load(), the activity's intent is this one: don't handle it twice.
+        launchIntentHandled = true
         handleIntent(intent)
     }
 
@@ -486,7 +551,8 @@ class NativeBridgePlugin(private val activity: Activity): Plugin(activity) {
 
     private fun handleIntent(intent: Intent?) {
         if (intent == null) return
-        Log.d("NativeBridgePlugin", "Received intent: action=${intent.action} data=${intent.data}")
+        // Not the whole address: a sign-in's answer has the token in it.
+        Log.d("NativeBridgePlugin", "Received intent: action=${intent.action} scheme=${intent.data?.scheme}")
 
         // OAuth callback uses a custom scheme on intent.data and is handled
         // separately from any user-shared content.
@@ -520,10 +586,15 @@ class NativeBridgePlugin(private val activity: Activity): Plugin(activity) {
                 // System share-sheet → "Send to Readest" (single file).
                 // The URI lives on EXTRA_STREAM, not on intent.data, which
                 // is why the previous data-only handler never saw share
-                // captures at all.
-                val uri = getExtraStream(intent) ?: return
-                tryTakePersistableReadPermission(uri)
-                emitSharedIntent("SEND", listOf(uri))
+                // captures at all. Browsers share a page's address as text
+                // instead, some with a title in front.
+                val file = getExtraStream(intent)
+                val address = intent.getStringExtra(Intent.EXTRA_TEXT)?.split(Regex("\\s+"))
+                    ?.firstOrNull { it.startsWith("http://") || it.startsWith("https://") }
+                val shared = listOfNotNull(file, address?.let(Uri::parse))
+                if (shared.isEmpty()) return
+                file?.let(::tryTakePersistableReadPermission)
+                emitSharedIntent("SEND", shared)
             }
 
             Intent.ACTION_SEND_MULTIPLE -> {
@@ -691,20 +762,8 @@ class NativeBridgePlugin(private val activity: Activity): Plugin(activity) {
                 val r = JSObject()
                 try {
                     val uri = Uri.parse(args.uri ?: "")
-                    val dst = File(args.dst ?: "")
-                    val inputStream = activity.contentResolver.openInputStream(uri)
-
-                    if (inputStream != null) {
-                        dst.outputStream().use { output ->
-                            inputStream.use { input ->
-                                input.copyTo(output)
-                            }
-                        }
-                        r.put("success", true)
-                    } else {
-                        r.put("success", false)
-                        r.put("error", "Failed to open input stream from URI")
-                    }
+                    copyUriToFile(activity.contentResolver, uri, File(args.dst ?: ""))
+                    r.put("success", true)
                 } catch (e: Exception) {
                     r.put("success", false)
                     r.put("error", e.message)
@@ -748,14 +807,12 @@ class NativeBridgePlugin(private val activity: Activity): Plugin(activity) {
                                         null,
                                         PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY,
                                     )
-                                    val bytes = ByteArrayOutputStream().use { output ->
-                                        if (!bitmap.compress(Bitmap.CompressFormat.JPEG, 85, output)) {
-                                            throw IOException("Failed to encode PDF cover")
-                                        }
-                                        output.toByteArray()
+                                    val output = JpegBuffer()
+                                    if (!bitmap.compress(Bitmap.CompressFormat.JPEG, 85, output)) {
+                                        throw IOException("Failed to encode PDF cover")
                                     }
                                     JSObject().apply {
-                                        put("coverBase64", Base64.encodeToString(bytes, Base64.NO_WRAP))
+                                        put("coverBase64", output.toBase64())
                                         put("coverMime", "image/jpeg")
                                     }
                                 } finally {
@@ -884,13 +941,48 @@ class NativeBridgePlugin(private val activity: Activity): Plugin(activity) {
         }
     }
 
+    /**
+     * The edges the system's navigation buttons cover while shown, whether or not
+     * they show now (#9231). None with gesture navigation, whose handle keeps no
+     * tappable area, or on a device without a navigation bar.
+     */
+    private fun navigationButtonInsets(): Insets {
+        val insets = ViewCompat.getRootWindowInsets(activity.window.decorView) ?: return Insets.NONE
+        val bar = insets.getInsetsIgnoringVisibility(WindowInsetsCompat.Type.navigationBars())
+        return when {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ->
+                Insets.min(bar, insets.getInsetsIgnoringVisibility(WindowInsetsCompat.Type.tappableElement()))
+            // Android 10 has gestures but no tappable insets for a hidden bar.
+            Build.VERSION.SDK_INT == Build.VERSION_CODES.Q &&
+                Settings.Secure.getInt(activity.contentResolver, "navigation_mode", 0) == 2 -> Insets.NONE
+            else -> bar
+        }
+    }
+
     @Command
     fun set_system_ui_visibility(invoke: Invoke) {
         val args = invoke.parseArgs(SetSystemUIVisibilityRequestArgs::class.java)
+        val host = activity as? LaunchPlaceholderHost
+        if (args.launchReady == true) {
+            host?.onLaunchContentReady()
+            val ret = JSObject()
+            ret.put("success", true)
+            invoke.resolve(ret)
+            return
+        }
         val visible = args.visible ?: false
-        var isDarkMode = args.darkMode ?: false
+        val showNavigationBar = args.navigationBarVisible == true && navigationButtonInsets() != Insets.NONE
+        val isDarkMode = args.darkMode ?: false
         val ret = JSObject()
         try {
+            args.launchTheme?.let { LaunchTheme.save(activity, it) }
+            // Shows while a reloaded page has not painted yet.
+            val bgColor = LaunchTheme.color(isDarkMode)
+            if (host != null) {
+                host.setLaunchBackgroundColor(bgColor)
+            } else {
+                webViewRef?.setBackgroundColor(bgColor)
+            }
             val window = activity.window
             val decorView = window.decorView
             if (!visible) {
@@ -922,12 +1014,19 @@ class NativeBridgePlugin(private val activity: Activity): Plugin(activity) {
                             WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
                         )
                     }
+                    var hidden = if (visible) WindowInsets.Type.navigationBars() else WindowInsets.Type.systemBars()
                     if (visible) {
                         controller.show(WindowInsets.Type.statusBars())
-                        controller.hide(WindowInsets.Type.navigationBars())
-                    } else {
-                        controller.hide(WindowInsets.Type.systemBars())
                     }
+                    if (showNavigationBar) {
+                        controller.setSystemBarsAppearance(
+                            if (isDarkMode) 0 else WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS,
+                            WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+                        )
+                        controller.show(WindowInsets.Type.navigationBars())
+                        hidden = hidden and WindowInsets.Type.navigationBars().inv()
+                    }
+                    controller.hide(hidden)
                 }
             } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 val compatController = WindowCompat.getInsetsController(window, decorView)
@@ -938,19 +1037,27 @@ class NativeBridgePlugin(private val activity: Activity): Plugin(activity) {
                     } else {
                         it.isAppearanceLightStatusBars = false
                     }
+                    var hidden = if (visible) WindowInsetsCompat.Type.navigationBars() else WindowInsetsCompat.Type.systemBars()
                     if (visible) {
                         it.show(WindowInsetsCompat.Type.statusBars())
-                        it.hide(WindowInsetsCompat.Type.navigationBars())
-                    } else {
-                        it.hide(WindowInsetsCompat.Type.systemBars())
                     }
+                    if (showNavigationBar) {
+                        it.isAppearanceLightNavigationBars = !isDarkMode
+                        it.show(WindowInsetsCompat.Type.navigationBars())
+                        hidden = hidden and WindowInsetsCompat.Type.navigationBars().inv()
+                    }
+                    it.hide(hidden)
                 }
             } else {
                 @Suppress("DEPRECATION")
                 decorView.systemUiVisibility = buildList {
                     add(View.SYSTEM_UI_FLAG_LAYOUT_STABLE)
                     add(View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION)
-                    add(View.SYSTEM_UI_FLAG_HIDE_NAVIGATION)
+                    if (!showNavigationBar) {
+                        add(View.SYSTEM_UI_FLAG_HIDE_NAVIGATION)
+                    } else if (!isDarkMode) {
+                        add(View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR)
+                    }
                     add(View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN)
                     add(View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY)
 
@@ -966,6 +1073,10 @@ class NativeBridgePlugin(private val activity: Activity): Plugin(activity) {
             window.statusBarColor = Color.TRANSPARENT
             @Suppress("DEPRECATION")
             window.navigationBarColor = Color.TRANSPARENT
+            if (showNavigationBar && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                // The page paints what is behind the buttons in its own colour.
+                window.isNavigationBarContrastEnforced = false
+            }
             ret.put("success", true)
         } catch (e: Exception) {
             ret.put("success", false)
@@ -1127,6 +1238,14 @@ class NativeBridgePlugin(private val activity: Activity): Plugin(activity) {
                     bottomCornerRadius = maxOf(left, right)
                 }
                 ret.put("bottomCornerRadius", bottomCornerRadius / density)
+                val buttons = navigationButtonInsets()
+                if (buttons != Insets.NONE) {
+                    ret.put("navigationBar", JSObject().apply {
+                        put("right", buttons.right / density)
+                        put("bottom", buttons.bottom / density)
+                        put("left", buttons.left / density)
+                    })
+                }
             } else {
                 ret.put("top", 0)
                 ret.put("right", 0)
@@ -1780,6 +1899,54 @@ class NativeBridgePlugin(private val activity: Activity): Plugin(activity) {
     fun set_reading_widget_catalog(invoke: Invoke) {
         ReadingWidgetStore.writeCatalog(activity, invoke.getArgs().toString())
         invoke.resolve()
+    }
+
+    // Created by the first cover screen command (the Android settings panel's
+    // status probe, or the reader with the setting on).
+    private var coverScreen: CoverScreenController? = null
+
+    private fun coverScreen(): CoverScreenController =
+        coverScreen ?: CoverScreenController(activity, pluginScope) { supported, status ->
+            triggerEvent("cover-screen-status", JSObject().apply {
+                put("supported", supported)
+                put("status", status)
+            })
+        }.also { coverScreen = it }
+
+    @Command
+    fun get_cover_screen_status(invoke: Invoke) {
+        pluginScope.launch {
+            val (supported, status) = coverScreen().status()
+            invoke.resolve(JSObject().apply {
+                put("supported", supported)
+                put("status", status)
+            })
+        }
+    }
+
+    @Command
+    fun set_cover_screen_book(invoke: Invoke) {
+        val args = invoke.parseArgs(SetCoverScreenBookRequestArgs::class.java)
+        pluginScope.launch {
+            coverScreen().setBook(CoverScreenController.Book(args))
+            invoke.resolve()
+        }
+    }
+
+    @Command
+    fun start_cover_screen(invoke: Invoke) {
+        pluginScope.launch {
+            coverScreen().start()
+            invoke.resolve()
+        }
+    }
+
+    @Command
+    fun stop_cover_screen(invoke: Invoke) {
+        pluginScope.launch {
+            coverScreen?.stop()
+            invoke.resolve()
+        }
     }
 
     // ── Sync passphrase keychain ──────────────────────────────────────
@@ -2570,9 +2737,9 @@ class NativeBridgePlugin(private val activity: Activity): Plugin(activity) {
                                 pluginScope.launch {
                                     try {
                                         val data = withContext(Dispatchers.IO) {
-                                            val out = ByteArrayOutputStream()
+                                            val out = JpegBuffer()
                                             bitmap.compress(Bitmap.CompressFormat.JPEG, 90, out)
-                                            Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+                                            out.toBase64()
                                         }
                                         invoke.resolve(JSObject().put("data", data))
                                     } finally {
@@ -2702,6 +2869,7 @@ class NativeBridgePlugin(private val activity: Activity): Plugin(activity) {
         val ret = JSObject()
         ret.put("isBoox", penController.isBooxDevice())
         ret.put("rawDrawing", penController.canRawDraw())
+        ret.put("nativeInk", penController.paintsInk())
         invoke.resolve(ret)
     }
 
@@ -2713,6 +2881,17 @@ class NativeBridgePlugin(private val activity: Activity): Plugin(activity) {
         var height: Double = 0.0
         var strokeWidth: Double = 1.0
         var strokeColor: String = "#000000"
+        var marker: Boolean = false
+        var erasing: Boolean = false
+        var excludes: List<PenRectArgs> = emptyList()
+    }
+
+    @InvokeArg
+    class PenRectArgs {
+        var left: Double = 0.0
+        var top: Double = 0.0
+        var width: Double = 0.0
+        var height: Double = 0.0
     }
 
     /** Region and stroke width arrive in CSS px; the pen SDK works in view px. */
@@ -2735,8 +2914,20 @@ class NativeBridgePlugin(private val activity: Activity): Plugin(activity) {
                     (args.width * density).toFloat(),
                     (args.height * density).toFloat(),
                 ),
-                (args.strokeWidth * density).toFloat(),
-                color,
+                PenStyle(
+                    widthPx = (args.strokeWidth * density).toFloat(),
+                    color = color,
+                    marker = args.marker,
+                    erasing = args.erasing,
+                    excludes = args.excludes.map {
+                        PenRegion(
+                            (it.left * density).toFloat(),
+                            (it.top * density).toFloat(),
+                            (it.width * density).toFloat(),
+                            (it.height * density).toFloat(),
+                        )
+                    },
+                ),
             ) { points, kind -> emitPenBatch(points, kind, density) }
             invoke.resolve()
         }

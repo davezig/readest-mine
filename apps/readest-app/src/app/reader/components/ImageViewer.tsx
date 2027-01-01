@@ -9,7 +9,7 @@ import { Insets } from '@/types/misc';
 import { eventDispatcher } from '@/utils/event';
 import { canShareText } from '@/utils/share';
 import { dataUrlToBytes, imageExtensionFromMime } from '@/utils/image';
-import { mountDarkMonochromeFilter, mountWhiteTransparencyFilter } from '@/utils/imageBackground';
+import { mountDarkMonochromeFilter } from '@/utils/imageBackground';
 import {
   isLightColor,
   probeImageInk,
@@ -17,6 +17,7 @@ import {
   type ImageInk,
   type ImageRenderStyle,
 } from '@/app/reader/utils/imageRenderStyle';
+import type { PinnedImageData } from './PinnedImage';
 import ZoomControls from './ZoomControls';
 import { ImageMenu } from './ImageContextMenu';
 
@@ -29,12 +30,14 @@ interface ImageViewerProps {
   // How the book page drew this image (its `filter` and the plate it filled the
   // transparent area with). The raw bitmap on the viewer's dimmed backdrop is
   // not what the page shows: an ornament whose white background is transparency
-  // renders as dark ink on a dark backdrop and vanishes. Absent for images the
+  // renders as dark ink on a dark backdrop and vanishes. The viewer copies it
+  // without Transparent Image Background's filter (#8109). Absent for images the
   // reader does not lay out itself (a book cover, a dictionary illustration).
   renderStyle?: ImageRenderStyle | null;
   onClose: () => void;
   onPrevious?: () => void;
   onNext?: () => void;
+  onPin?: (image: PinnedImageData) => void;
 }
 
 const MIN_SCALE = 0.5;
@@ -59,6 +62,7 @@ const ImageViewer: React.FC<ImageViewerProps> = ({
   onClose,
   onPrevious,
   onNext,
+  onPin,
   gridInsets,
 }) => {
   const _ = useTranslation();
@@ -134,18 +138,23 @@ const ImageViewer: React.FC<ImageViewerProps> = ({
   }, []);
 
   // The page's filter, copied below, names its definition by id.
-  useEffect(() => mountWhiteTransparencyFilter(document), []);
   useEffect(() => mountDarkMonochromeFilter(document, themeCode.fg), [themeCode.fg]);
 
   // A cached image can already be decoded before the load event would fire, and
-  // rotating the device or resizing the window changes the fit size.
+  // rotating the device or resizing the window changes the fit size. So do
+  // Android's navigation buttons, which move some time after a rotation (#9231).
   useEffect(() => {
     setPixelPerfectScale(null);
     setFitSize(null);
     setRenderScale(1);
     measureFit();
     window.addEventListener('resize', measureFit);
-    return () => window.removeEventListener('resize', measureFit);
+    const observer = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(measureFit) : null;
+    if (containerRef.current) observer?.observe(containerRef.current);
+    return () => {
+      window.removeEventListener('resize', measureFit);
+      observer?.disconnect();
+    };
   }, [src, measureFit]);
 
   // Commit a settled zoom into the layout size (see the `fitSize` note). The
@@ -615,6 +624,12 @@ const ImageViewer: React.FC<ImageViewerProps> = ({
   // switches theme, and the section reloads without it. The image's own pixels
   // do not have that problem (see `resolveImagePlate`).
   const [ink, setInk] = useState<ImageInk | null>(null);
+  // A cleared white background lets the page show through; on the dimmed
+  // backdrop it breaks a drawing into specks (#8109). Keep the rest of the
+  // page's filter (dark-mode invert).
+  const imageFilter = renderStyle?.filter
+    ?.replace(/url\([^)]*readest-white-transparent[^)]*\)/, '')
+    .trim();
   const pagePlate = renderStyle?.plate ?? null;
   // A page fill is only trustworthy when it is actually paper: the reader
   // rewrites a book's light backgrounds to the theme color in dark mode, so the
@@ -636,9 +651,27 @@ const ImageViewer: React.FC<ImageViewerProps> = ({
     };
   }, [src, fromPage, pagePlateIsPaper]);
 
-  const plate = resolveImagePlate({ pagePlate, filter: renderStyle?.filter, ink });
+  const plate = resolveImagePlate({ pagePlate, filter: imageFilter, ink });
+  // Reproduce what the page painted: its filter (less the white transparency),
+  // and the plate it filled the image's transparent area with. Without them a
+  // line drawing whose white background is alpha renders as dark ink on the
+  // dimmed backdrop (see `ImageRenderStyle`).
+  const pageStyle = {
+    ...(imageFilter && imageFilter !== 'none' ? { filter: imageFilter } : {}),
+    ...(plate ? { backgroundColor: plate } : {}),
+  };
 
   if (!src) return null;
+
+  const handlePin = () => {
+    const { naturalWidth, naturalHeight } = imageRef.current!;
+    onPin?.({
+      src: decodeURIComponent(src),
+      alt: caption ?? '',
+      ratio: naturalWidth / naturalHeight || 1,
+      style: pageStyle,
+    });
+  };
 
   // Desktop right-click gets the same image menu as an image in the book.
   const handleContextMenu = (e: React.MouseEvent) => {
@@ -658,7 +691,7 @@ const ImageViewer: React.FC<ImageViewerProps> = ({
         tabIndex={-1}
         role='button'
         aria-label={_('Image viewer')}
-        className='no-context-menu fixed inset-0 z-50 flex items-center justify-center outline-hidden'
+        className='image-viewer no-context-menu fixed inset-0 z-50 flex items-center justify-center outline-hidden'
         onKeyDown={handleKeyDown}
         onWheel={handleWheel}
         onTouchMove={onTouchMove}
@@ -681,6 +714,7 @@ const ImageViewer: React.FC<ImageViewerProps> = ({
             canShare={canShare}
             onClose={onClose}
             onSave={handleSaveImage}
+            onPin={onPin && handlePin}
             onZoomIn={handleZoomIn}
             onZoomOut={handleZoomOut}
             onReset={handleReset}
@@ -742,14 +776,7 @@ const ImageViewer: React.FC<ImageViewerProps> = ({
             onDoubleClick={onDoubleClick}
             onContextMenu={handleContextMenu}
             style={{
-              // Reproduce what the page painted: the same filter, and the plate
-              // it filled the image's transparent area with. Without them a
-              // line drawing whose white background is alpha renders as dark ink
-              // on the dimmed backdrop (see `ImageRenderStyle`).
-              ...(renderStyle?.filter && renderStyle.filter !== 'none'
-                ? { filter: renderStyle.filter }
-                : {}),
-              ...(plate ? { backgroundColor: plate } : {}),
+              ...pageStyle,
               // Once measured, the layout size is explicit so committed zoom can
               // grow it past the container (`flexShrink` keeps the centering
               // flexbox from clamping it back to the container size).

@@ -9,8 +9,9 @@ import { useBookDataStore } from '@/store/bookDataStore';
 import { useSettingsStore } from '@/store/settingsStore';
 import { useTranslation } from '@/hooks/useTranslation';
 import { useResetViewSettings } from '@/hooks/useResetSettings';
-import { isCJKEnv } from '@/utils/misc';
-import { getStyles } from '@/utils/style';
+import { getUserLang, isCJKEnv } from '@/utils/misc';
+import { applyViewportUnits, getStyles } from '@/utils/style';
+import { getDirection } from '@/libs/document';
 import { getMaxInlineSize } from '@/utils/config';
 import { saveViewSettings } from '@/helpers/settings';
 import { getBookDirFromWritingMode, getBookLangCode } from '@/utils/book';
@@ -48,6 +49,7 @@ const LayoutPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterRese
   const [textIndent, setTextIndent] = useState(viewSettings.textIndent!);
   const [fullJustification, setFullJustification] = useState(viewSettings.fullJustification);
   const [hyphenation, setHyphenation] = useState(viewSettings.hyphenation);
+  const [removeBlankLines, setRemoveBlankLines] = useState(viewSettings.removeBlankLines);
   const [marginTopPx, setMarginTopPx] = useState(viewSettings.marginPx || viewSettings.marginTopPx);
   const [marginBottomPx, setMarginBottomPx] = useState(viewSettings.marginBottomPx);
   const [marginLeftPx, setMarginLeftPx] = useState(viewSettings.marginLeftPx);
@@ -91,6 +93,7 @@ const LayoutPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterRese
   );
   const [progressStyle, setProgressStyle] = useState(viewSettings.progressStyle);
   const [referencePageCount, setReferencePageCount] = useState(viewSettings.referencePageCount);
+  const [chineseNumerals, setChineseNumerals] = useState(viewSettings.chineseNumerals);
   const [headerFooterFontSize, setHeaderFooterFontSize] = useState(
     viewSettings.headerFooterFontSize,
   );
@@ -126,6 +129,7 @@ const LayoutPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterRese
       textIndent: setTextIndent,
       fullJustification: setFullJustification,
       hyphenation: setHyphenation,
+      removeBlankLines: setRemoveBlankLines,
       marginTopPx: setMarginTopPx,
       marginBottomPx: setMarginBottomPx,
       marginLeftPx: setMarginLeftPx,
@@ -148,6 +152,7 @@ const LayoutPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterRese
       showRemainingTime: setShowRemainingTime,
       showRemainingPages: setShowRemainingPages,
       showProgressInfo: setShowProgressInfo,
+      chineseNumerals: setChineseNumerals,
       showStickyProgressBar: setShowStickyProgressBar,
       solidScrolledFooter: setSolidScrolledFooter,
       showCurrentTime: setShowCurrentTime,
@@ -167,39 +172,56 @@ const LayoutPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterRese
   }, []);
 
   useEffect(() => {
+    if (paragraphMargin === viewSettings.paragraphMargin) return;
     saveViewSettings(envConfig, bookKey, 'paragraphMargin', paragraphMargin);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [paragraphMargin]);
 
   useEffect(() => {
+    if (lineHeight === viewSettings.lineHeight) return;
     saveViewSettings(envConfig, bookKey, 'lineHeight', lineHeight);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [lineHeight]);
 
   useEffect(() => {
+    if (wordSpacing === viewSettings.wordSpacing) return;
     saveViewSettings(envConfig, bookKey, 'wordSpacing', wordSpacing);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [wordSpacing]);
 
   useEffect(() => {
+    if (letterSpacing === viewSettings.letterSpacing) return;
     saveViewSettings(envConfig, bookKey, 'letterSpacing', letterSpacing);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [letterSpacing]);
 
   useEffect(() => {
+    if (textIndent === viewSettings.textIndent) return;
     saveViewSettings(envConfig, bookKey, 'textIndent', textIndent);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [textIndent]);
 
   useEffect(() => {
+    if (fullJustification === viewSettings.fullJustification) return;
     saveViewSettings(envConfig, bookKey, 'fullJustification', fullJustification);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [fullJustification]);
 
   useEffect(() => {
+    if (hyphenation === viewSettings.hyphenation) return;
     saveViewSettings(envConfig, bookKey, 'hyphenation', hyphenation);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [hyphenation]);
+
+  // Per book: the global write is skipped. The book reloads because the
+  // option rewrites its sections as they load.
+  useEffect(() => {
+    if (removeBlankLines === viewSettings.removeBlankLines) return;
+    saveViewSettings(envConfig, bookKey, 'removeBlankLines', removeBlankLines, true, false).then(
+      () => recreateViewer(envConfig, bookKey),
+    );
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [removeBlankLines]);
 
   useEffect(() => {
     if (marginTopPx === viewSettings.marginTopPx) return;
@@ -336,6 +358,9 @@ const LayoutPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterRese
     if (writingMode === viewSettings.writingMode) return;
     // global settings are not supported for writing mode
     const prevWritingMode = viewSettings.writingMode;
+    // The renderer reads the direction only as the book opens, and only the
+    // file says which one Default is.
+    const turnsAround = view?.book.dir === 'rtl' || writingMode === 'auto';
     if (writingMode.includes('vertical')) {
       viewSettings.vertical = true;
     } else {
@@ -346,10 +371,17 @@ const LayoutPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterRese
         const newViewSettings = getViewSettings(bookKey)!;
         view.renderer.setStyles?.(getStyles(newViewSettings));
         view.book.dir = getBookDirFromWritingMode(writingMode);
+        // The open sections turn without reloading, so their vh basis
+        // follows the new direction here (#8734).
+        for (const { doc } of view.renderer.getContents()) {
+          const vertical = !!doc.body && getDirection(doc).vertical;
+          applyViewportUnits(doc, view.clientWidth, view.clientHeight, vertical);
+        }
       }
       if (
         prevWritingMode !== writingMode &&
-        (['horizontal-rl', 'vertical-rl'].includes(writingMode) ||
+        (turnsAround ||
+          ['horizontal-rl', 'vertical-rl'].includes(writingMode) ||
           ['horizontal-rl', 'vertical-rl'].includes(prevWritingMode))
       ) {
         recreateViewer(envConfig, bookKey);
@@ -377,26 +409,31 @@ const LayoutPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterRese
   }, [doubleBorder]);
 
   useEffect(() => {
+    if (borderColor === viewSettings.borderColor) return;
     saveViewSettings(envConfig, bookKey, 'borderColor', borderColor, false, false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [borderColor]);
 
   useEffect(() => {
+    if (showRemainingTime === viewSettings.showRemainingTime) return;
     saveViewSettings(envConfig, bookKey, 'showRemainingTime', showRemainingTime, false, false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [showRemainingTime]);
 
   useEffect(() => {
+    if (showRemainingPages === viewSettings.showRemainingPages) return;
     saveViewSettings(envConfig, bookKey, 'showRemainingPages', showRemainingPages, false, false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [showRemainingPages]);
 
   useEffect(() => {
+    if (showProgressInfo === viewSettings.showProgressInfo) return;
     saveViewSettings(envConfig, bookKey, 'showProgressInfo', showProgressInfo, false, false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [showProgressInfo]);
 
   useEffect(() => {
+    if (showStickyProgressBar === viewSettings.showStickyProgressBar) return;
     saveViewSettings(
       envConfig,
       bookKey,
@@ -409,21 +446,25 @@ const LayoutPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterRese
   }, [showStickyProgressBar]);
 
   useEffect(() => {
+    if (solidScrolledFooter === viewSettings.solidScrolledFooter) return;
     saveViewSettings(envConfig, bookKey, 'solidScrolledFooter', solidScrolledFooter, false, false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [solidScrolledFooter]);
 
   useEffect(() => {
+    if (showCurrentTime === viewSettings.showCurrentTime) return;
     saveViewSettings(envConfig, bookKey, 'showCurrentTime', showCurrentTime, false, false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [showCurrentTime]);
 
   useEffect(() => {
+    if (use24HourClock === viewSettings.use24HourClock) return;
     saveViewSettings(envConfig, bookKey, 'use24HourClock', use24HourClock, false, false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [use24HourClock]);
 
   useEffect(() => {
+    if (showCurrentBatteryStatus === viewSettings.showCurrentBatteryStatus) return;
     saveViewSettings(
       envConfig,
       bookKey,
@@ -436,6 +477,7 @@ const LayoutPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterRese
   }, [showCurrentBatteryStatus]);
 
   useEffect(() => {
+    if (showBatteryPercentage === viewSettings.showBatteryPercentage) return;
     saveViewSettings(
       envConfig,
       bookKey,
@@ -448,16 +490,25 @@ const LayoutPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterRese
   }, [showBatteryPercentage]);
 
   useEffect(() => {
+    if (progressStyle === viewSettings.progressStyle) return;
     saveViewSettings(envConfig, bookKey, 'progressStyle', progressStyle, false, false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [progressStyle]);
 
   useEffect(() => {
+    if (referencePageCount === viewSettings.referencePageCount) return;
     saveViewSettings(envConfig, bookKey, 'referencePageCount', referencePageCount, true, false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [referencePageCount]);
 
   useEffect(() => {
+    if (chineseNumerals === viewSettings.chineseNumerals) return;
+    saveViewSettings(envConfig, bookKey, 'chineseNumerals', chineseNumerals, false, false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [chineseNumerals]);
+
+  useEffect(() => {
+    if (headerFooterFontSize === viewSettings.headerFooterFontSize) return;
     saveViewSettings(
       envConfig,
       bookKey,
@@ -470,6 +521,7 @@ const LayoutPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterRese
   }, [headerFooterFontSize]);
 
   useEffect(() => {
+    if (headerFooterTextColor === viewSettings.headerFooterTextColor) return;
     saveViewSettings(
       envConfig,
       bookKey,
@@ -482,6 +534,7 @@ const LayoutPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterRese
   }, [headerFooterTextColor]);
 
   useEffect(() => {
+    if (headerFooterBackground === viewSettings.headerFooterBackground) return;
     saveViewSettings(
       envConfig,
       bookKey,
@@ -494,6 +547,7 @@ const LayoutPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterRese
   }, [headerFooterBackground]);
 
   useEffect(() => {
+    if (headerFooterBgOpacity === viewSettings.headerFooterBgOpacity) return;
     saveViewSettings(
       envConfig,
       bookKey,
@@ -681,6 +735,14 @@ const LayoutPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterRese
           onChange={() => setHyphenation(!hyphenation)}
           data-setting-id='settings.layout.hyphenation'
         />
+        <SettingsSwitchRow
+          label={_('Remove Blank Lines')}
+          description={_('Hide empty lines between paragraphs in this book.')}
+          checked={removeBlankLines}
+          disabled={!bookData?.book || bookData.isFixedLayout}
+          onChange={() => setRemoveBlankLines(!removeBlankLines)}
+          data-setting-id='settings.layout.removeBlankLines'
+        />
       </BoxedList>
 
       <BoxedList title={_('Page')} data-setting-id='settings.layout.pageMargins'>
@@ -827,6 +889,14 @@ const LayoutPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterRese
             min={0}
             max={10000}
             data-setting-id='settings.layout.referencePageCount'
+          />
+        )}
+        {isVertical && getUserLang() === 'zh' && (
+          <SettingsSwitchRow
+            label={_('Chinese Numerals')}
+            checked={chineseNumerals}
+            disabled={!showFooter}
+            onChange={() => setChineseNumerals(!chineseNumerals)}
           />
         )}
         <SettingsSwitchRow

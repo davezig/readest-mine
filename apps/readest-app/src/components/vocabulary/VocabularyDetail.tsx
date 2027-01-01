@@ -18,6 +18,9 @@ import type { VocabularyEntry } from '@/services/vocabulary/types';
 import { eventDispatcher } from '@/utils/event';
 import { navigateToReader } from '@/utils/nav';
 import { getLocale } from '@/utils/misc';
+import { groupMembers, groupParent, withGroupHint } from '@/services/vocabulary/groups';
+import WordGroupPicker from './WordGroupPicker';
+import SourceLine from './SourceLine';
 
 const escapeRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
@@ -34,10 +37,13 @@ const Highlighted: React.FC<{ sentence: string; word: string }> = ({ sentence, w
   );
 };
 
-const HintEditor: React.FC<{ entry: VocabularyEntry; onDone: () => void }> = ({
-  entry,
-  onDone,
-}) => {
+type DictionariesLoad = React.RefObject<Promise<boolean> | null>;
+
+const HintEditor: React.FC<{
+  entry: VocabularyEntry;
+  dictionariesLoad: DictionariesLoad;
+  onDone: () => void;
+}> = ({ entry, dictionariesLoad, onDone }) => {
   const _ = useTranslation();
   const { appService } = useEnv();
   const [value, setValue] = useState(entry.hint ?? '');
@@ -62,6 +68,8 @@ const HintEditor: React.FC<{ entry: VocabularyEntry; onDone: () => void }> = ({
     try {
       let hint = '';
       if (source === 'dictionary') {
+        // Opened from the library, the dictionaries may still be loading.
+        await dictionariesLoad.current;
         const { settings, dictionaries } = useCustomDictionaryStore.getState();
         const providers = getEnabledProviders({
           settings,
@@ -141,18 +149,49 @@ const HintEditor: React.FC<{ entry: VocabularyEntry; onDone: () => void }> = ({
 
 interface VocabularyDetailProps {
   entry: VocabularyEntry;
+  dictionariesLoad: DictionariesLoad;
+  deleteButtonRef: React.Ref<HTMLButtonElement>;
+  onDeleted: () => void;
   onBack: () => void;
   onOpenBook?: () => void;
 }
 
-const VocabularyDetail: React.FC<VocabularyDetailProps> = ({ entry, onBack, onOpenBook }) => {
+const VocabularyDetail: React.FC<VocabularyDetailProps> = ({
+  entry,
+  dictionariesLoad,
+  deleteButtonRef,
+  onDeleted,
+  onBack,
+  onOpenBook,
+}) => {
   const _ = useTranslation();
   const router = useRouter();
   const library = useLibraryStore((s) => s.library);
   const [editing, setEditing] = useState(false);
   const [lookingUp, setLookingUp] = useState(false);
 
-  useEffect(() => setEditing(false), [entry.id]);
+  const entries = useVocabularyStore((s) => s.entries);
+  const members = groupMembers(entries, entry).map((e) => withGroupHint(entries, e));
+  const parent = groupParent(entries, entry);
+  const child = parent.id !== entry.id;
+  const [action, setAction] = useState<'join' | 'ungroup' | 'delete'>();
+  const leave = (kind: 'ungroup' | 'delete', successor?: string) => {
+    if (!child && members.length > 2 && !successor) {
+      setAction(kind);
+      return;
+    }
+    const store = useVocabularyStore.getState();
+    if (kind === 'delete') {
+      store.remove(entry.id, successor);
+      onDeleted();
+    } else store.ungroup(entry.id, successor);
+    setAction(undefined);
+  };
+
+  useEffect(() => {
+    setEditing(false);
+    setAction(undefined);
+  }, [entry.id, entry.group?.parent]);
 
   const inLibrary = (hash?: string) =>
     !!hash && library.some((b) => b.hash === hash && !b.deletedAt);
@@ -167,7 +206,12 @@ const VocabularyDetail: React.FC<VocabularyDetailProps> = ({ entry, onBack, onOp
   };
 
   return (
-    <section aria-label={entry.word} className='flex min-h-0 flex-1 flex-col overflow-y-auto p-4'>
+    <section
+      aria-label={entry.word}
+      // The review keys wait until the hint is saved or the group picked.
+      data-editing={editing || !!action}
+      className='flex min-h-0 flex-1 flex-col overflow-y-auto p-4'
+    >
       <div className='-ms-3 -me-3 flex items-center gap-1'>
         <button
           type='button'
@@ -175,7 +219,7 @@ const VocabularyDetail: React.FC<VocabularyDetailProps> = ({ entry, onBack, onOp
           onClick={onBack}
           className='btn btn-ghost btn-circle h-11 min-h-11 w-11 shrink-0 p-0 sm:hidden'
         >
-          <MdArrowBack size={20} className='rtl:rotate-180' />
+          <MdArrowBack size={20} className='rtl:-scale-x-100' />
         </button>
         <h2 dir='auto' className='min-w-0 flex-1 text-xl font-bold break-words sm:ps-3'>
           {entry.word}
@@ -191,12 +235,11 @@ const VocabularyDetail: React.FC<VocabularyDetailProps> = ({ entry, onBack, onOp
         </button>
         <button
           type='button'
+          ref={deleteButtonRef}
           aria-label={_('Delete')}
           title={_('Delete')}
-          onClick={() => {
-            useVocabularyStore.getState().remove(entry.id);
-            onBack();
-          }}
+          // The next word opens here, and a double-click would delete it too.
+          onClick={(e) => e.detail < 2 && leave('delete')}
           className='btn btn-ghost btn-circle h-11 min-h-11 w-11 shrink-0 p-0'
         >
           <LuTrash2 size={19} className='not-eink:text-error' />
@@ -204,20 +247,26 @@ const VocabularyDetail: React.FC<VocabularyDetailProps> = ({ entry, onBack, onOp
       </div>
 
       <div className='mt-2'>
-        {editing ? (
-          <HintEditor entry={entry} onDone={() => setEditing(false)} />
+        {editing && !child ? (
+          <HintEditor
+            entry={entry}
+            dictionariesLoad={dictionariesLoad}
+            onDone={() => setEditing(false)}
+          />
         ) : (
           <div className='flex items-center gap-2'>
             <span className={clsx('text-sm', !entry.hint && 'not-eink:opacity-60')}>
               {entry.hint || _('No hint saved')}
             </span>
-            <button
-              type='button'
-              className='btn btn-ghost btn-xs eink-bordered'
-              onClick={() => setEditing(true)}
-            >
-              {_('Edit Hint')}
-            </button>
+            {!child && !action && (
+              <button
+                type='button'
+                className='btn btn-ghost btn-xs eink-bordered'
+                onClick={() => setEditing(true)}
+              >
+                {_('Edit Hint')}
+              </button>
+            )}
           </div>
         )}
       </div>
@@ -225,6 +274,82 @@ const VocabularyDetail: React.FC<VocabularyDetailProps> = ({ entry, onBack, onOp
       <div className='mt-3 flex justify-start'>
         <VocabularyChips word={entry.word} lang={entry.lang} />
       </div>
+
+      {action ? (
+        <WordGroupPicker
+          key={action}
+          word={entry}
+          leaving={action !== 'join'}
+          choices={
+            action === 'join'
+              ? Object.values(entries).filter(
+                  (e) =>
+                    !e.deletedAt &&
+                    e.lang === entry.lang &&
+                    e.id !== entry.id &&
+                    groupParent(entries, e).id === e.id,
+                )
+              : members.filter((e) => e.id !== entry.id)
+          }
+          onCancel={() => setAction(undefined)}
+          onChoose={(id) => {
+            if (action === 'join') useVocabularyStore.getState().groupWith(entry.id, id);
+            else leave(action, id);
+          }}
+        />
+      ) : (
+        !editing && (
+          <div className='mt-2 flex flex-wrap items-center gap-2 text-sm'>
+            {members.length > 1 ? (
+              <>
+                <span className='min-w-0 break-words'>
+                  {child
+                    ? _('Inherited from {{word}}', { word: parent.word })
+                    : _('Variants: {{number}}', { number: members.length - 1 })}
+                </span>
+                {child && (
+                  <button
+                    type='button'
+                    className='btn btn-ghost btn-sm eink-bordered min-h-11'
+                    onClick={() => useVocabularyStore.getState().promote(entry.id)}
+                  >
+                    {_('Make parent')}
+                  </button>
+                )}
+                <button
+                  type='button'
+                  className='btn btn-ghost btn-sm eink-bordered min-h-11'
+                  onClick={() => leave('ungroup')}
+                >
+                  {_('Ungroup')}
+                </button>
+                {!child && members.some((e) => e.state !== 'mastered') && (
+                  <button
+                    type='button'
+                    className='btn btn-ghost btn-sm eink-bordered not-eink:px-0 min-h-11'
+                    onClick={() =>
+                      useVocabularyStore.getState().setState(
+                        members.map((e) => e.id),
+                        'mastered',
+                      )
+                    }
+                  >
+                    {_('Mark group as Mastered')}
+                  </button>
+                )}
+              </>
+            ) : (
+              <button
+                type='button'
+                className='btn btn-ghost btn-sm eink-bordered min-h-11'
+                onClick={() => setAction('join')}
+              >
+                {_('Group with…')}
+              </button>
+            )}
+          </div>
+        )
+      )}
 
       <h3 className='not-eink:opacity-60 mt-4 mb-2 text-xs font-medium tracking-wide uppercase'>
         {_('Sentences')}
@@ -242,11 +367,7 @@ const VocabularyDetail: React.FC<VocabularyDetailProps> = ({ entry, onBack, onOp
                 <Highlighted sentence={o.sentence} word={entry.word} />
               </p>
               <div className='mt-1 flex items-center gap-2 text-xs'>
-                <span className='not-eink:opacity-60 min-w-0 flex-1 truncate'>
-                  {[o.bookTitle, new Date(o.at).toLocaleDateString(getLocale())]
-                    .filter(Boolean)
-                    .join(' · ')}
-                </span>
+                <SourceLine bookTitle={o.bookTitle} at={o.at} className='min-w-0 flex-1' />
                 {o.cfi && o.bookHash && inLibrary(o.bookHash) && (
                   <button
                     type='button'

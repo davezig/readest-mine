@@ -4,6 +4,8 @@ import org.w3c.dom.Node
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.StringReader
+import java.util.IdentityHashMap
+import java.util.regex.Pattern
 import java.util.zip.ZipFile
 import javax.xml.parsers.DocumentBuilderFactory
 import org.xml.sax.InputSource
@@ -26,6 +28,7 @@ internal data class ColdEpubSegment(
  */
 internal object ColdEpubText {
     private const val MAX_SEGMENT_CHARS = 2_500
+    private val wordPattern = Pattern.compile("\\S+")
     private val blockElements = setOf(
         "address", "article", "aside", "blockquote", "br", "div", "figcaption", "footer",
         "h1", "h2", "h3", "h4", "h5", "h6", "header", "hr", "li", "main", "nav",
@@ -123,26 +126,38 @@ internal object ColdEpubText {
                 .replace("&quot;", "\"")
         }
         return buildList {
+            val slots = IdentityHashMap<Node, CfiSlot>()
+            val words = wordPattern.matcher("")
             var lineOffset = resumeOffset
             for (line in text.substring(resumeOffset).split('\n')) {
                 val normalized = StringBuilder()
-                val offsets = IntArray(line.length)
-                for (word in Regex("\\S+").findAll(line)) {
-                    if (normalized.isNotEmpty()) {
-                        offsets[normalized.length] = lineOffset + word.range.first - 1
+                // Only a line that can span multiple speech chunks needs a position
+                // for each character. Otherwise the first word anchors the whole line.
+                val offsets = if (line.length > MAX_SEGMENT_CHARS) IntArray(line.length) else null
+                var firstOffset = 0
+                words.reset(line)
+                while (words.find()) {
+                    val start = words.start()
+                    val end = words.end()
+                    if (normalized.isEmpty()) {
+                        firstOffset = lineOffset + start
+                    } else {
+                        offsets?.set(normalized.length, lineOffset + start - 1)
                         normalized.append(' ')
                     }
-                    for (index in word.range) {
-                        offsets[normalized.length] = lineOffset + index
-                        normalized.append(line[index])
+                    if (offsets != null) {
+                        for (index in start until end) {
+                            offsets[normalized.length + (index - start)] = lineOffset + index
+                        }
                     }
+                    normalized.append(line, start, end)
                 }
                 var chunkOffset = 0
                 if (normalized.isNotEmpty()) {
                     val normalizedText = normalized.toString()
                     for (chunk in splitLongSegment(normalizedText)) {
                         val start = normalizedText.indexOf(chunk, chunkOffset)
-                        val sourceOffset = offsets[start]
+                        val sourceOffset = offsets?.get(start) ?: firstOffset
                         val runIndex = runs.binarySearch {
                             when {
                                 sourceOffset < it.start -> 1
@@ -151,7 +166,7 @@ internal object ColdEpubText {
                             }
                         }
                         val run = runs.getOrNull(runIndex)
-                        val cfi = run?.let { localCfi(it.node, sourceOffset - it.start) }
+                        val cfi = run?.let { localCfi(it.node, sourceOffset - it.start, slots) }
                         add(TextSegment(chunk, cfi))
                         chunkOffset = start + chunk.length
                     }
@@ -161,24 +176,44 @@ internal object ColdEpubText {
         }
     }
 
+    private class CfiSlot(val index: Int, val offset: Int = 0)
+
+    // Paragraphs share ancestors. Index their siblings once per section.
+    private fun indexSlots(parent: Node, slots: IdentityHashMap<Node, CfiSlot>) {
+        indexCfiChildren(parent).forEachIndexed { index, child ->
+            when (child) {
+                is Node -> slots[child] = CfiSlot(index)
+                is List<*> -> {
+                    var offset = 0
+                    for (part in child) {
+                        part as Node
+                        slots[part] = CfiSlot(index, offset)
+                        offset += part.nodeValue?.length ?: 0
+                    }
+                }
+            }
+        }
+    }
+
     // Use the same odd text slots as the resolver, including adjacent text /
     // CDATA nodes. Offsets refer to the original DOM, before speech whitespace
     // normalization or long-chunk splitting.
-    private fun localCfi(textNode: Node, textOffset: Int): String {
+    private fun localCfi(
+        textNode: Node,
+        textOffset: Int,
+        slots: IdentityHashMap<Node, CfiSlot>,
+    ): String {
         var node = textNode
         var offset = textOffset
         val steps = mutableListOf<Int>()
         while (node.parentNode?.nodeType == Node.ELEMENT_NODE) {
             val parent = node.parentNode
-            val children = indexCfiChildren(parent)
-            val index = children.indexOfFirst {
-                it === node || (it is List<*> && it.any { child -> child === node })
+            val slot = slots[node] ?: run {
+                indexSlots(parent, slots)
+                slots.getValue(node)
             }
-            val slot = children[index]
-            if (slot is List<*>) {
-                offset += slot.takeWhile { it !== node }.sumOf { (it as Node).nodeValue?.length ?: 0 }
-            }
-            steps.add(index)
+            offset += slot.offset
+            steps.add(slot.index)
             node = parent
         }
         return steps.asReversed().joinToString("", postfix = ":$offset") { "/$it" }

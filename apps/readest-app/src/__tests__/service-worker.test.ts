@@ -12,7 +12,10 @@ type CachedResponseWillBeUsed = (options: {
 }) => Promise<Response | null | undefined>;
 type CacheKeyWillBeUsed = (options: { request: Request; mode: string }) => Promise<string>;
 type Route = {
-  matcher: (options: { url: URL; request: Pick<Request, 'mode'> }) => boolean;
+  matcher: (options: {
+    url: URL;
+    request: Pick<Request, 'mode' | 'cache' | 'destination'>;
+  }) => boolean;
   handler: {
     options: {
       cacheName?: string;
@@ -102,9 +105,14 @@ const fire = async (type: string) => {
   await Promise.all(pending);
 };
 
-const routeFor = (path: string, mode: RequestMode = 'navigate') =>
+const routeFor = (
+  path: string,
+  mode: RequestMode = 'navigate',
+  cache: RequestCache = 'default',
+  destination: RequestDestination = '',
+) =>
   serwist.runtimeCaching.find(({ matcher }) =>
-    matcher({ url: new URL(path, ORIGIN), request: { mode } }),
+    matcher({ url: new URL(path, ORIGIN), request: { mode, cache, destination } }),
   );
 const savedBody = async (path: string) =>
   (await (await caches.open(PAGES_CACHE_NAME.html)).match(`${ORIGIN}${path}`))?.text();
@@ -153,8 +161,32 @@ describe('service worker page cache', () => {
     ).not.toBe(PAGES_CACHE_NAME.html);
   });
 
+  // Downloads, and the OPDS requests the web app sends to its own origin, ask
+  // not to be stored: books and feeds don't belong in the offline cache.
+  test('stores no request that asks not to be stored', () => {
+    for (const path of ['/opds/catalog.xml', '/opds/book.epub', '/opds/cover.svg']) {
+      expect(routeFor(path, 'cors')).toBeDefined();
+      expect(routeFor(path, 'cors', 'no-store')).toBeUndefined();
+    }
+  });
+
   // In a tab the reader is saved under its full /reader/<ids> path, which the
   // first-segment cache key doesn't match.
+  test("leaves another site's pictures to the browser (#9305)", () => {
+    // Without CORS their pixels are opaque, and an isolated page refuses an
+    // opaque picture from the worker now and then.
+    const route = (url: string, mode: RequestMode) => routeFor(url, mode, 'default', 'image');
+    for (const url of [
+      'https://pictures.example/a.jpg',
+      'https://pictures.example/a.svg',
+      'https://cdn.jsdelivr.net/gh/someone/book/a.png',
+    ]) {
+      expect(route(url, 'no-cors'), url).toBeUndefined();
+      expect(route(url, 'cors'), url).toBeDefined();
+    }
+    expect(route('/images/a.png', 'no-cors')).toBeDefined();
+  });
+
   test('falls back to the full reader path, within the age limit', async () => {
     const fallback = routeFor('/reader/a1b2')?.handler.options.plugins?.find(
       (plugin) => plugin.cachedResponseWillBeUsed,

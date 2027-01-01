@@ -6,7 +6,8 @@ import type {
 } from './settings';
 import type { ReplicaRow } from './replica';
 
-export type BookshelfLayout = 'carousel' | 'grid' | 'list';
+/** 'masonry' is never stored: it comes from the View menu when a shelf renders. */
+export type BookshelfLayout = 'carousel' | 'grid' | 'list' | 'masonry';
 export type BookshelfFieldKind = 'text' | 'collection' | 'number' | 'date' | 'boolean';
 export type BookshelfDateUnit = 'days' | 'months' | 'years';
 export type BookshelfOperator =
@@ -43,6 +44,15 @@ export interface BookshelfSort {
   thenBy: LibrarySecondarySortByType;
   thenAscending: boolean;
 }
+/** A list of an OPDS catalog shown as a bookshelf (#8688). */
+export interface BookshelfOPDSList {
+  /** The page of the catalog that lists the books. */
+  url: string;
+  title: string;
+  /** The saved catalog whose login it needs, the same on every device. */
+  catalogId?: string;
+  catalogName: string;
+}
 export interface BookshelfDefinition {
   id: string;
   /** Empty built-in names are translated at render time. */
@@ -77,6 +87,9 @@ export interface BookshelfDefinition {
   limit?: number;
   exclusive: boolean;
   includeExclusiveBooks: boolean;
+  shareXRay?: boolean;
+  /** Shows this list instead of library books. */
+  opds?: BookshelfOPDSList;
 }
 export interface BookshelfReplicaRow extends ReplicaRow {
   /** Cache of a new anonymous shelf whose journal is authoritative until publication. */

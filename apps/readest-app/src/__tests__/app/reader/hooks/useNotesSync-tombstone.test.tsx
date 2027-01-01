@@ -46,7 +46,7 @@ const h = vi.hoisted(() => {
     syncNotesMock: vi.fn(async () => {}),
     removeGlobalOverlaysMock: vi.fn(),
     view: {
-      renderer: { getContents: () => [], primaryIndex: 0 },
+      renderer: { getContents: () => [{ index: 0 }], primaryIndex: 0 },
       addAnnotation: vi.fn(),
     },
   };
@@ -96,6 +96,8 @@ vi.mock('@/utils/xcfi', () => ({
 vi.mock('@/app/reader/utils/globalAnnotations', () => ({
   removeGlobalAnnotationOverlays: h.removeGlobalOverlaysMock,
 }));
+
+vi.mock('@/app/reader/hooks/useWindowActiveChanged', () => ({ useWindowActiveChanged: () => {} }));
 
 import { useNotesSync } from '@/app/reader/hooks/useNotesSync';
 

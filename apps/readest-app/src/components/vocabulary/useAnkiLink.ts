@@ -29,6 +29,7 @@ import {
   planAnkiImport,
   withNoteLangs,
 } from '@/services/vocabulary/anki';
+import { withGroupHint } from '@/services/vocabulary/groups';
 import {
   type AnkiCardRow,
   type AnkiDeck,
@@ -326,6 +327,30 @@ export const useAnkiLink = () => {
     return id ? entryProviders().find((p) => p.id === id) : undefined;
   };
 
+  /**
+   * The card dictionary's entries for the Anki file export, by word id. Unlike
+   * Sync there's no next time to fill the rest, so every word is looked up.
+   */
+  const fileExportEntries = async (words: VocabularyEntry[]) => {
+    const entryOf: Record<string, string> = {};
+    await loadDictionaries();
+    const provider = entryProvider();
+    if (!provider) return entryOf;
+    for (const [done, e] of words.entries()) {
+      // Each update restarts the toast's timer, which outlasts a lookup's timeout.
+      eventDispatcher.dispatch('toast', {
+        type: 'info',
+        message: _('Looking up dictionary entries ({{done}}/{{total}})…', {
+          done,
+          total: words.length,
+        }),
+        timeout: 20_000,
+      });
+      entryOf[e.id] = await lookupEntry(e.word, e.lang, provider);
+    }
+    return entryOf;
+  };
+
   /** Pull, then add Learning words the deck lacks, then bring mark tags in step. */
   const sync = async () => {
     if (!guard()) return;
@@ -341,7 +366,9 @@ export const useAnkiLink = () => {
       const existing = [...notes, ...known];
       // Words with no sentence came in from Anki, so they're already there.
       const learningOf = (all: Record<string, VocabularyEntry>) =>
-        Object.values(all).filter((e) => e.state === 'learning' && e.occurrences.length);
+        Object.values(all)
+          .filter((e) => e.state === 'learning' && e.occurrences.length)
+          .map((e) => withGroupHint(all, e));
       const learning = learningOf(useVocabularyStore.getState().entries);
       // Dictionary entries (#7728): the cards about to be added first, then
       // older cards without one, within the lookup budget.
@@ -547,6 +574,7 @@ export const useAnkiLink = () => {
     saveEntryPicker,
     closeEntryPicker: () => setEntryPicker(null),
     guardFileExport: guard,
+    fileExportEntries,
     audioPrompt: !!audioPrompt,
     answerAudioPrompt: (add: boolean) => audioPrompt?.(add),
     audioDeclined,

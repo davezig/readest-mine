@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import type { TTSVoicesGroup } from '@/services/tts/types';
 import type { VoiceLibrary } from '@/services/tts/voiceLibrary';
 
@@ -35,6 +35,7 @@ vi.mock('@/services/tts/voicePreview', () => ({
 
 import { TTSUtils } from '@/services/tts/TTSUtils';
 import TTSVoicesPage from '@/components/settings/TTSVoicesPage';
+import { useOnDeviceVoicesStore } from '@/store/onDeviceVoicesStore';
 
 const VOICES: Record<string, TTSVoicesGroup[]> = {
   en: [
@@ -58,7 +59,7 @@ const VOICES: Record<string, TTSVoicesGroup[]> = {
       id: 'edge-tts',
       name: 'Edge TTS',
       engine: 'edge-tts',
-      voices: [{ id: 'en-GB-RyanNeural', name: 'Ryan', lang: 'en-GB', gender: 'male' }],
+      voices: [{ id: 'en-GB-OliverNeural', name: 'Oliver', lang: 'en-GB', gender: 'male' }],
     },
   ],
   fr: [
@@ -66,7 +67,7 @@ const VOICES: Record<string, TTSVoicesGroup[]> = {
       id: 'edge-tts',
       name: 'Edge TTS',
       engine: 'edge-tts',
-      voices: [{ id: 'fr-FR-DeniseNeural', name: 'Denise', lang: 'fr-FR', gender: 'female' }],
+      voices: [{ id: 'fr-FR-YvetteNeural', name: 'Yvette', lang: 'fr-FR', gender: 'female' }],
     },
   ],
 };
@@ -131,20 +132,37 @@ describe('TTSVoicesPage', () => {
 
   afterEach(cleanup);
 
+  it('lists the voices again once the on-device ones are downloaded or deleted', async () => {
+    const setInstalled = (installed: boolean) =>
+      act(() =>
+        useOnDeviceVoicesStore.setState({ status: { supported: true, installed, size: 90 } }),
+      );
+    setInstalled(false);
+    let voices = VOICES['fr']!;
+    renderPage({ library: { languages: ['en'], getVoices: async () => voices } });
+    await screen.findByText('Yvette');
+    voices = VOICES['en']!;
+    setInstalled(true);
+    expect(await screen.findByText('Oliver')).toBeTruthy();
+    voices = VOICES['fr']!;
+    setInstalled(false);
+    await waitFor(() => expect(screen.queryByText('Oliver')).toBeNull());
+  });
+
   it("picks a language's default voice without touching the other languages", async () => {
     const { onDefaultChange } = renderPage();
-    fireEvent.click(await screen.findByText('Ryan'));
+    fireEvent.click(await screen.findByText('Oliver'));
     expect(TTSUtils.getDefaultVoice('en')).toEqual({
       engine: 'edge-tts',
-      voiceId: 'en-GB-RyanNeural',
+      voiceId: 'en-GB-OliverNeural',
     });
     expect(onDefaultChange).toHaveBeenCalled();
-    expect(screen.getByText('Ryan').closest('button')!.getAttribute('aria-current')).toBe('true');
+    expect(screen.getByText('Oliver').closest('button')!.getAttribute('aria-current')).toBe('true');
 
     fireEvent.change(screen.getByLabelText('Language'), { target: { value: 'fr' } });
-    fireEvent.click(await screen.findByText('Denise'));
-    expect(TTSUtils.getDefaultVoice('fr')?.voiceId).toBe('fr-FR-DeniseNeural');
-    expect(TTSUtils.getDefaultVoice('en')?.voiceId).toBe('en-GB-RyanNeural');
+    fireEvent.click(await screen.findByText('Yvette'));
+    expect(TTSUtils.getDefaultVoice('fr')?.voiceId).toBe('fr-FR-YvetteNeural');
+    expect(TTSUtils.getDefaultVoice('en')?.voiceId).toBe('en-GB-OliverNeural');
   });
 
   it('a voice the plan lacks can be previewed but leads to the plans to be chosen', async () => {
@@ -158,11 +176,11 @@ describe('TTSVoicesPage', () => {
 
   it('from the library, a preview reads a sample in the voice’s own language', async () => {
     renderPage();
-    fireEvent.click(await screen.findByLabelText('Preview Ryan'));
+    fireEvent.click(await screen.findByLabelText('Preview Oliver'));
     await waitFor(() => expect(state.play).toHaveBeenCalled());
     expect(state.play.mock.calls[0]![0]).toMatchObject({
       engine: 'edge-tts',
-      voiceId: 'en-GB-RyanNeural',
+      voiceId: 'en-GB-OliverNeural',
       lang: 'en-GB',
       text: expect.stringMatching(/^Hello!/),
     });
@@ -192,18 +210,18 @@ describe('TTSVoicesPage', () => {
     fireEvent.click(await screen.findByLabelText('Preview Heart'));
     expect(state.push).toHaveBeenCalledWith(expect.stringMatching(/^\/auth/));
     expect(state.play).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByLabelText('Preview Ryan'));
+    fireEvent.click(screen.getByLabelText('Preview Oliver'));
     await waitFor(() => expect(state.play).toHaveBeenCalled());
   });
 
   it('lists every engine at first; the engine picker narrows the list to one', async () => {
     renderPage();
     expect(await screen.findByText('Heart')).toBeTruthy();
-    expect(screen.getByText('Ryan')).toBeTruthy();
+    expect(screen.getByText('Oliver')).toBeTruthy();
     expect(engineSelect().selectedOptions[0]!.text).toBe('All');
 
     pickEngine('Edge TTS');
-    expect(screen.getByText('Ryan')).toBeTruthy();
+    expect(screen.getByText('Oliver')).toBeTruthy();
     expect(screen.queryByText('Heart')).toBeNull();
 
     pickEngine('All');
@@ -211,14 +229,14 @@ describe('TTSVoicesPage', () => {
   });
 
   it('with one engine picked, its starred voices are listed under Favorites first', async () => {
-    TTSUtils.toggleFavoriteVoice('edge-tts', 'en-GB-RyanNeural');
+    TTSUtils.toggleFavoriteVoice('edge-tts', 'en-GB-OliverNeural');
     renderPage();
     await screen.findByText('Heart');
 
     pickEngine('Edge TTS');
     const titles = screen.queryAllByRole('heading').map((heading) => heading.textContent);
     expect(titles).toEqual(['Favorites', 'Edge TTS']);
-    expect(screen.getAllByText('Ryan')).toHaveLength(2);
+    expect(screen.getAllByText('Oliver')).toHaveLength(2);
 
     pickEngine('Readest Voice');
     expect(screen.queryByText('Favorites')).toBeNull();
@@ -238,17 +256,45 @@ describe('TTSVoicesPage', () => {
     expect(screen.queryByText('Bella')).toBeNull();
   });
 
+  it('keeps its list until the voices of a changed library are there (#9881)', async () => {
+    let answer = (_groups: TTSVoicesGroup[]) => {};
+    const getVoices = () => new Promise<TTSVoicesGroup[]>((resolve) => (answer = resolve));
+    const page = (shown: VoiceLibrary) => (
+      <TTSVoicesPage
+        library={shown}
+        lang='en'
+        bookKey={null}
+        onBack={vi.fn()}
+        onDefaultChange={vi.fn()}
+        initialSection=''
+        onLeave={vi.fn()}
+      />
+    );
+    const { rerender } = render(page(library));
+    await screen.findByText('Oliver');
+    rerender(page({ languages: ['en', 'fr'], getVoices }));
+    expect(screen.getByText('Oliver')).toBeTruthy();
+    await act(async () => answer(await customLibrary.getVoices('en')));
+    expect(screen.getByText('Alloy')).toBeTruthy();
+
+    // Another language's voices are never shown for the one picked.
+    fireEvent.change(screen.getByLabelText('Language'), { target: { value: 'fr' } });
+    expect(screen.queryByText('Alloy')).toBeNull();
+    await act(async () => answer(VOICES['fr']!));
+    expect(screen.getByText('Yvette')).toBeTruthy();
+  });
+
   it('the filter finds voices by name or language across every engine', async () => {
     renderPage();
     await screen.findByText('Heart');
-    fireEvent.change(screen.getByLabelText('Filter voices'), { target: { value: 'ryan' } });
-    expect(screen.getByText('Ryan')).toBeTruthy();
+    fireEvent.change(screen.getByLabelText('Filter voices'), { target: { value: 'oliver' } });
+    expect(screen.getByText('Oliver')).toBeTruthy();
     expect(screen.queryByText('Heart')).toBeNull();
 
     fireEvent.change(screen.getByLabelText('Filter voices'), {
       target: { value: 'united kingdom' },
     });
-    expect(screen.getByText('Ryan')).toBeTruthy();
+    expect(screen.getByText('Oliver')).toBeTruthy();
     expect(screen.queryByText('Heart')).toBeNull();
 
     fireEvent.click(screen.getByLabelText('Clear'));
@@ -291,7 +337,7 @@ describe('TTSVoicesPage', () => {
 
     renderPage({ initialSection: shown });
     expect(await screen.findByText('Heart')).toBeTruthy();
-    expect(screen.queryByText('Ryan')).toBeNull();
+    expect(screen.queryByText('Oliver')).toBeNull();
     expect(engineSelect().selectedOptions[0]!.text).toBe('Readest Voice');
   });
 });

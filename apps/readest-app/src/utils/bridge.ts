@@ -48,7 +48,11 @@ export interface InstallPackageResponse {
 
 export interface SetSystemUIVisibilityRequest {
   visible: boolean;
+  /** Android: show the navigation buttons, on a device that navigates with them. */
+  navigationBarVisible: boolean;
   darkMode: boolean;
+  /** Android: the theme the next launch opens in, 'auto' for the system's. */
+  launchTheme?: 'auto' | 'light' | 'dark';
 }
 
 export interface SetSystemUIVisibilityResponse {
@@ -95,6 +99,8 @@ export interface GetSafeAreaInsetsResponse {
   statusBarHidden?: boolean;
   /** iPhone Duo: hinge status and folding region (window points). */
   fold?: DuoFoldState;
+  /** Android: the edges its navigation buttons cover while shown; absent with gestures. */
+  navigationBar?: { right: number; bottom: number; left: number };
   error?: string;
 }
 
@@ -190,6 +196,10 @@ export async function setMulticastLock(acquire: boolean): Promise<void> {
 //    toolbar. Chromium shows it through paths that never fire a cancelable
 //    `contextmenu` event, so DOM-level preventDefault can't stop it;
 //    MainActivity refuses floating action modes while this flag is set.
+//    Several surfaces can hold it at once: set it through
+//    holdSystemSelectionMenuOff (#8885), never directly.
+//    On iOS (#8045) it gates the edit menu (Copy / Look Up / Share), which
+//    starts off; useSystemSelectionMenu lets it through for selected app text.
 export async function setSelectionSuppressed(
   request: SetSelectionSuppressedRequest,
 ): Promise<void> {
@@ -208,7 +218,8 @@ export async function installPackage(
 }
 
 export async function setSystemUIVisibility(
-  request: SetSystemUIVisibilityRequest,
+  // `launchReady` alone ends the loading dots of an Android e-ink launch.
+  request: SetSystemUIVisibilityRequest | { launchReady: true },
 ): Promise<SetSystemUIVisibilityResponse> {
   const result = await invoke<SetSystemUIVisibilityResponse>(
     'plugin:native-bridge|set_system_ui_visibility',
@@ -411,6 +422,19 @@ export interface CaptureWebviewRegionRequest {
   height: number;
 }
 
+// The Chromium desktops (WebView2, CEF) take the region in device pixels: only
+// the page knows its exact scale, which includes Windows' text size setting.
+const isChromiumDesktop = () => ['windows', 'linux'].includes(getOSPlatform());
+const toDevicePixels = ({ x, y, width, height }: CaptureWebviewRegionRequest) => {
+  const scale = window.devicePixelRatio;
+  return {
+    x: Math.round(x * scale),
+    y: Math.round(y * scale),
+    width: Math.round(width * scale),
+    height: Math.round(height * scale),
+  };
+};
+
 /**
  * Capture a region of the running webview for the mesh page-curl texture
  * (#555): PNG bytes on macOS, JPEG bytes on iOS/Android (phone-CPU PNG
@@ -427,16 +451,9 @@ export async function captureWebviewRegion(
   const image = await invoke<ArrayBuffer>('plugin:native-bridge|capture_webview_region', {
     payload: request,
   });
-  const os = getOSPlatform();
-  if (os !== 'windows' && os !== 'linux') return image;
-  const scale = window.devicePixelRatio;
-  return await createImageBitmap(
-    new Blob([image]),
-    Math.round(request.x * scale),
-    Math.round(request.y * scale),
-    Math.round(request.width * scale),
-    Math.round(request.height * scale),
-  );
+  if (!isChromiumDesktop()) return image;
+  const { x, y, width, height } = toDevicePixels(request);
+  return await createImageBitmap(new Blob([image]), x, y, width, height);
 }
 
 export interface CoverWebviewRegionResponse {
@@ -445,20 +462,29 @@ export interface CoverWebviewRegionResponse {
 
 /**
  * Freeze the on-screen pixels of a webview region behind a native snapshot
- * view/window that `captureWebviewRegion` does not see (iOS and Android). The
- * two-column page curl uses it to capture the incoming column under its
- * overlay without ever showing it (#6106). Rejects where unimplemented.
+ * view/window that `captureWebviewRegion` does not see. The page curl uses it
+ * to capture the incoming column (#6106) or the previous page under its
+ * overlay without ever showing them. Rejects where there is no native capture.
  */
 export async function coverWebviewRegion(
   request: CaptureWebviewRegionRequest,
 ): Promise<CoverWebviewRegionResponse> {
   return await invoke<CoverWebviewRegionResponse>('plugin:native-bridge|cover_webview_region', {
-    payload: request,
+    payload: isChromiumDesktop() ? toDevicePixels(request) : request,
   });
 }
 
-/** Remove the cover put up by `coverWebviewRegion`; stale tokens are ignored. */
+/**
+ * Remove the cover put up by `coverWebviewRegion`; stale tokens are ignored.
+ * Call it once the page under the cover has painted. Chromium can take two more
+ * frames to bring that to the screen, and the cover would be gone before then.
+ */
 export async function uncoverWebviewRegion(request: { token: number }): Promise<void> {
+  if (isChromiumDesktop()) {
+    await new Promise<void>((resolve) => {
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+    });
+  }
   await invoke('plugin:native-bridge|uncover_webview_region', { payload: request });
 }
 
@@ -774,6 +800,8 @@ export async function icloudEnsureDownloaded(
 export interface QueryPenCapabilitiesResponse {
   isBoox: boolean;
   rawDrawing: boolean;
+  /** The app can paint the pen's live stroke over the page (Android). */
+  nativeInk: boolean;
 }
 
 export async function queryPenCapabilities(): Promise<QueryPenCapabilitiesResponse> {
@@ -787,6 +815,11 @@ export interface StartRawDrawingRequest {
   height: number;
   strokeWidth: number;
   strokeColor: string;
+  marker: boolean;
+  /** The pen erases: it reports its path but paints nothing. */
+  erasing: boolean;
+  /** Areas over the region that the pen taps instead of drawing on. */
+  excludes: { left: number; top: number; width: number; height: number }[];
 }
 
 export async function startRawDrawing(request: StartRawDrawingRequest): Promise<void> {
@@ -814,12 +847,17 @@ export interface OnDeviceLLMStatusResponse {
   languages?: string[];
 }
 
+/** A reply shape the on-device model generates in, declared in OnDeviceLLM.swift. */
+export type OnDeviceLLMFormat = 'xray';
+
 export interface OnDeviceLLMGenerateRequest {
   requestId: string;
   instructions: string;
   prompt: string;
   temperature?: number;
   maxTokens?: number;
+  /** Generate the reply in this shape (guided generation). */
+  format?: OnDeviceLLMFormat;
 }
 
 export async function getOnDeviceLLMStatus(): Promise<OnDeviceLLMStatusResponse> {

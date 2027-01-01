@@ -24,6 +24,7 @@ describe("ReadestSync page turns (WebDAV position clock)", function()
                 localsend_enabled = false,
             },
             ui = {
+                bookmark = {},
                 document = { info = { has_pages = true } },
                 getCurrentPage = function() return page end,
                 doc_settings = {

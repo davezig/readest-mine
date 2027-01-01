@@ -1,7 +1,14 @@
 import type { CapturedTurnHost, CapturedTurnStyle } from './capturedTurn';
 import { NativePageTurn } from './nativePageTurn';
 
-type PushSession = { progress: number; ready: boolean; raf: number };
+type PushSession = {
+  forward: boolean;
+  progress: number;
+  ready: boolean;
+  raf: number;
+  /** Has no retained turn to scrub: a committed release navigates. */
+  navigates?: boolean;
+};
 
 /** Flat fixed-layout turns keep the real page views resident in the renderer.
  * Curl/flip retain their existing native renderer and texture bank. */
@@ -42,18 +49,26 @@ export class RetainedPageTurn extends NativePageTurn {
     forward: boolean,
     rtl: boolean,
     style: CapturedTurnStyle = 'curl',
+    origin = 0,
   ): Promise<boolean> {
     if (!this.supports(style)) {
       if (this.push) void this.endDrag(false);
-      return this.queue.then(() => super.beginDrag(forward, rtl, style));
+      const begin = () => super.beginDrag(forward, rtl, style, origin);
+      // The turn exists at once, for a tap that ends it in the same breath.
+      return this.pushes.size ? this.queue.then(begin) : begin();
     }
     if (this.push) void this.endDrag(false);
-    const session: PushSession = { progress: 0, ready: false, raf: 0 };
+    const session: PushSession = { forward, progress: 0, ready: false, raf: 0 };
     this.push = session;
     this.pushes.add(session);
     const started = this.queue.then(async () => {
       try {
         if (this.dead || this.pageHost.isCaptureAllowed?.() === false) return false;
+        // The turn before this one landed on a comic page read by halves (#9233).
+        if (!this.supports(style)) {
+          session.navigates = true;
+          return true;
+        }
         const ready = await this.renderer.beginPageTurn!(forward);
         if (this.dead) return false;
         if (this.pageHost.isCaptureAllowed?.() === false) {
@@ -67,7 +82,7 @@ export class RetainedPageTurn extends NativePageTurn {
         if (!this.dead) this.renderer.cancelPageTurn!();
         throw error;
       } finally {
-        if (!session.ready) {
+        if (!session.ready && !session.navigates) {
           if (this.push === session) this.push = null;
           this.pushes.delete(session);
         }
@@ -77,9 +92,9 @@ export class RetainedPageTurn extends NativePageTurn {
     return started;
   }
 
-  override moveDrag(progress: number, grabY: number) {
+  override moveDrag(progress: number, grabY: number, row?: number) {
     const session = this.push;
-    if (!session) return super.moveDrag(progress, grabY);
+    if (!session) return super.moveDrag(progress, grabY, row);
     session.progress = Math.max(0, Math.min(1, progress));
     if (!session.ready || session.raf) return;
     session.raf = requestAnimationFrame(() => {
@@ -90,12 +105,20 @@ export class RetainedPageTurn extends NativePageTurn {
 
   override endDrag(commit: boolean, velocity = 0): Promise<void> {
     const session = this.push;
-    if (!session) return super.endDrag(commit, velocity);
+    if (!session) {
+      const end = () => super.endDrag(commit, velocity);
+      // Behind a turn that itself waits for a push to settle.
+      return this.pushes.size ? this.queue.then(end) : end();
+    }
     this.push = null;
     cancelAnimationFrame(session.raf);
     const ended = this.queue
       .then(async () => {
-        if (!session.ready || this.dead) return;
+        if (this.dead) return;
+        if (session.navigates && commit && this.pageHost.isCaptureAllowed?.() !== false) {
+          await this.pageHost.navigate(session.forward);
+        }
+        if (!session.ready) return;
         this.renderer.movePageTurn!(session.progress);
         const distance = Math.abs((commit ? 1 : 0) - session.progress);
         const boost = Math.min(2, Math.max(1, Math.abs(velocity) / 0.3));
@@ -132,7 +155,7 @@ export class RetainedPageTurn extends NativePageTurn {
   override invalidatePreparedCapture() {
     if (this.pageHost.isCaptureAllowed?.() === false) {
       this.renderer.cancelPageTurn?.();
-      if (this.push) this.push.ready = false;
+      if (this.push) Object.assign(this.push, { ready: false, navigates: false });
     }
     super.invalidatePreparedCapture();
   }

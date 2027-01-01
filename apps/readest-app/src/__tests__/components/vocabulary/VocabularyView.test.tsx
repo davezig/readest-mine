@@ -1,6 +1,15 @@
 import type React from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import {
+  act,
+  cleanup,
+  configure,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from '@testing-library/react';
 
 import VocabularyView from '@/components/vocabulary/VocabularyView';
 import { DropdownProvider } from '@/context/DropdownContext';
@@ -61,7 +70,9 @@ vi.mock('@/services/vocabulary/ankiDroid', async (importOriginal) => ({
 }));
 vi.mock('next/navigation', () => ({ useRouter: () => ({ push }) }));
 vi.mock('@/app/reader/components/annotator/DictionarySheet', () => ({
-  default: ({ word }: { word: string }) => <div data-testid='dict-sheet' data-word={word} />,
+  default: ({ word }: { word: string }) => (
+    <dialog open data-testid='dict-sheet' data-word={word} />
+  ),
 }));
 vi.mock('@/services/vocabulary/hintSources', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/services/vocabulary/hintSources')>()),
@@ -72,6 +83,12 @@ vi.mock('@/services/vocabulary/hintSources', async (importOriginal) => ({
 vi.mock('@/services/dictionaries/registry', () => ({
   getEnabledProviders: () => dicts.providers,
 }));
+
+// Many tests drive the whole view, its menus and an Anki sync. That takes up
+// to a second alone and several times that on a busy machine, so give the
+// tests and their waits room.
+vi.setConfig({ testTimeout: 15_000 });
+configure({ asyncUtilTimeout: 5_000 });
 
 const entry = (key: string, patch: Partial<VocabularyEntry>, bookHash = 'd'): VocabularyEntry => ({
   id: `en:${key}`,
@@ -133,6 +150,176 @@ beforeEach(() => {
 afterEach(() => cleanup());
 
 describe('VocabularyView', () => {
+  const row = (name: string) => screen.getByRole('button', { name });
+  const words = () => useVocabularyStore.getState().entries;
+
+  it('leaves the selected word alone while the dictionary dialog is open', () => {
+    render(<VocabularyView />);
+    fireEvent.click(row('sandworm'));
+    fireEvent.click(row('Look up'));
+    const sheet = screen.getByRole('dialog');
+    fireEvent.keyDown(sheet, { key: 'Delete' });
+    expect(words()['en:sandworm']!.deletedAt).toBeNull();
+    fireEvent.keyDown(sheet, { key: 'm' });
+    expect(words()['en:sandworm']!.state).toBe('none');
+  });
+
+  it('lets the user choose a new parent when deleting a group parent by keyboard', () => {
+    const store = useVocabularyStore.getState();
+    store.groupWith('en:sandworm', 'en:spice');
+    store.groupWith('en:ball', 'en:spice');
+    render(<VocabularyView />);
+    fireEvent.click(row('spice'));
+    fireEvent.keyDown(row('spice'), { key: 'Delete' });
+    expect(screen.getByText('Choose a new parent')).toBeTruthy();
+    expect(words()['en:spice']!.deletedAt).toBeNull();
+    const detail = within(screen.getByRole('region', { name: 'spice' }));
+    fireEvent.click(detail.getByRole('button', { name: /^ball/ }));
+    fireEvent.click(row('Confirm'));
+    expect(words()['en:sandworm']!.group?.parent).toBe('en:ball');
+    expect(words()['en:spice']!.deletedAt).toBeTruthy();
+    expect(document.activeElement).toBe(row('ball'));
+  });
+
+  it('marks a whole group as Mastered from its parent only', () => {
+    const store = useVocabularyStore.getState();
+    store.groupWith('en:sandworm', 'en:spice');
+    render(<VocabularyView />);
+    const markGroup = () => screen.queryByRole('button', { name: 'Mark group as Mastered' });
+    fireEvent.click(row('ball'));
+    expect(markGroup()).toBeNull();
+    fireEvent.click(row('sandworm'));
+    expect(markGroup()).toBeNull();
+    fireEvent.click(row('spice'));
+    fireEvent.click(markGroup()!);
+    const states = Object.values(words()).map((e) => `${e.key} ${e.state}`);
+    expect(states).toEqual(['spice mastered', 'sandworm mastered', 'ball none']);
+    expect(markGroup()).toBeNull();
+  });
+
+  it('moves through visible words, marks them and keeps the next word focused after deletion', () => {
+    render(<VocabularyView />);
+    fireEvent.click(row('sandworm'));
+    fireEvent.keyDown(row('sandworm'), { key: 'ArrowDown' });
+    expect(document.activeElement).toBe(row('ball'));
+    fireEvent.keyDown(row('ball'), { key: 'l' });
+    expect(words()['en:ball']!.state).toBe('learning');
+    fireEvent.keyDown(row('ball'), { key: 'ArrowUp' });
+    fireEvent.keyDown(row('sandworm'), { key: 'm' });
+    expect(words()['en:sandworm']!.state).toBe('mastered');
+    fireEvent.keyDown(row('sandworm'), { key: 'Backspace' });
+    expect(listWords()).toEqual(['ball', 'spice']);
+    expect(document.activeElement).toBe(row('ball'));
+    fireEvent.keyDown(row('ball'), { key: 'Delete', repeat: true });
+    expect(listWords()).toEqual(['ball', 'spice']);
+  });
+
+  it('selects a range in displayed order and shrinks it from the original anchor', () => {
+    render(<VocabularyView />);
+    fireEvent.click(row('spice'));
+    fireEvent.click(row('sandworm'), { shiftKey: true });
+    fireEvent.keyDown(row('sandworm'), { key: 'm' });
+    expect(Object.values(words()).map((e) => e.state)).toEqual([
+      'mastered',
+      'mastered',
+      'mastered',
+    ]);
+    expect(useVocabularyStore.getState().version).toBe(2);
+    fireEvent.click(row('ball'), { shiftKey: true });
+    fireEvent.click(row('Learning'));
+    expect(words()['en:spice']!.state).toBe('learning');
+    expect(words()['en:ball']!.state).toBe('learning');
+    expect(words()['en:sandworm']!.state).toBe('mastered');
+    fireEvent.click(row('sandworm'));
+    expect(screen.getByRole('region', { name: 'sandworm' })).toBeTruthy();
+  });
+
+  it('continues review at the end of a range and when a mark hides the current word', () => {
+    render(<VocabularyView />);
+    fireEvent.click(row('sandworm'));
+    fireEvent.click(row('ball'), { shiftKey: true });
+    fireEvent.keyDown(row('ball'), { key: 'ArrowDown' });
+    expect(document.activeElement).toBe(row('spice'));
+    fireEvent.click(screen.getByRole('button', { name: /^Looked Up/ }));
+    fireEvent.click(row('sandworm'));
+    fireEvent.keyDown(row('sandworm'), { key: 'l' });
+    expect(listWords()).toEqual(['ball']);
+    expect(document.activeElement).toBe(row('ball'));
+    fireEvent.keyDown(row('ball'), { key: 'm' });
+    expect(screen.getByText('No words match')).toBeTruthy();
+  });
+
+  it('goes on from the end of a backward range after a filter drops a word in it', () => {
+    seed([
+      entry('ale', { state: 'learning', createdAt: 4 }),
+      entry('bun', { state: 'learning', createdAt: 3 }),
+      entry('cod', { createdAt: 2 }),
+      entry('dal', { state: 'learning', createdAt: 1 }),
+    ]);
+    render(<VocabularyView />);
+    expect(listWords()).toEqual(['ale', 'bun', 'cod', 'dal']);
+    fireEvent.click(row('dal'));
+    fireEvent.click(row('bun'), { shiftKey: true });
+    fireEvent.click(screen.getByRole('button', { name: /^Learning.*3/ }));
+    expect(listWords()).toEqual(['ale', 'bun', 'dal']);
+    fireEvent.keyDown(row('bun'), { key: 'ArrowDown' });
+    expect(screen.getByRole('region', { name: 'dal' })).toBeTruthy();
+  });
+
+  it.each([
+    'ctrlKey',
+    'metaKey',
+  ])('toggles words with %s and confirms only bulk deletion', (modifier) => {
+    render(<VocabularyView />);
+    fireEvent.click(row('spice'));
+    for (const word of ['ball', 'sandworm', 'ball'])
+      fireEvent.click(row(word), { [modifier]: true });
+    fireEvent.click(row('Mastered'));
+    expect(words()['en:ball']!.state).toBe('none');
+    fireEvent.keyDown(row('sandworm'), { key: 'Delete' });
+    expect(listWords()).toHaveLength(3);
+    fireEvent.click(row('Cancel'));
+    expect(listWords()).toHaveLength(3);
+    fireEvent.click(row('Delete'));
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }));
+    expect(listWords()).toEqual(['ball']);
+    for (const id of ['en:spice', 'en:sandworm']) {
+      expect(words()[id]).toMatchObject({
+        dirty: true,
+        occurrences: [],
+        deletedAt: expect.any(Number),
+      });
+      expect(words()[id]!.hint).toBeUndefined();
+    }
+  });
+
+  it('leaves text editing, composition, system shortcuts and filtered-out words alone', () => {
+    render(<VocabularyView />);
+    fireEvent.click(row('sandworm'));
+    fireEvent.click(row('Edit Hint'));
+    for (const field of [
+      screen.getByRole('searchbox'),
+      screen.getByRole('textbox', { name: 'Hint' }),
+    ]) {
+      for (const key of ['m', 'l', 'Delete', 'Backspace', 'ArrowDown'])
+        fireEvent.keyDown(field, { key });
+    }
+    // The editor holds every review key back, so close it before the rest.
+    fireEvent.click(row('Cancel'));
+    for (const modifier of ['metaKey', 'ctrlKey', 'altKey', 'isComposing']) {
+      fireEvent.keyDown(row('sandworm'), { key: 'm', [modifier]: true });
+    }
+    expect(useVocabularyStore.getState().version).toBe(1);
+    fireEvent.keyDown(row('sandworm'), { key: 'm' });
+    expect(words()['en:sandworm']!.state).toBe('mastered');
+    fireEvent.click(row('spice'), { shiftKey: true });
+    fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'ball' } });
+    fireEvent.keyDown(row('ball'), { key: 'Delete' });
+    expect(words()['en:ball']!.deletedAt).toBeTruthy();
+    expect(words()['en:sandworm']!.deletedAt).toBeNull();
+    expect(words()['en:spice']!.deletedAt).toBeNull();
+  });
+
   it('sorts the visible vocabulary by saved sentences, date added, or word', () => {
     // Each choice gives a different order, so none can stand in for another.
     const saved = (n: number, at: number) =>
@@ -148,9 +335,11 @@ describe('VocabularyView', () => {
       </DropdownProvider>,
     );
     expect(listWords()).toEqual(['zebra', 'apple', 'mango']);
+    // By label: each role query by name here costs ~60 ms alone, and there
+    // are twelve of them.
     const choose = (name: string) => {
-      fireEvent.click(screen.getByRole('button', { name: 'Sort by' }));
-      fireEvent.click(screen.getByRole('menuitem', { name: `${name} - OFF` }));
+      fireEvent.click(screen.getByLabelText('Sort by'));
+      fireEvent.click(screen.getByLabelText(`${name} - OFF`));
       return listWords();
     };
     expect(choose('Most Saved Sentences')).toEqual(['mango', 'apple', 'zebra']);
@@ -247,6 +436,53 @@ describe('VocabularyView', () => {
     );
   });
 
+  it('shows reimported editions as one book and includes words from both editions', () => {
+    const fromEdition = (word: string, bookHash: string, bookAuthor: string) =>
+      entry(word, {
+        occurrences: [{ sentence: word, at: 10, bookHash, bookTitle: 'Dune', bookAuthor }],
+      });
+    seed([
+      fromEdition('spice', 'dune-v1', 'Frank Herbert'),
+      fromEdition('sandworm', 'dune-v2', 'Frank Herbert'),
+      fromEdition('dunes', 'other-dune', 'Another Author'),
+      fromEdition('desert', 'unknown-dune', ''),
+    ]);
+    render(<VocabularyView />);
+    const select = screen.getByRole('combobox', { name: 'Book' });
+    expect(within(select).getAllByRole('option')).toHaveLength(4);
+    const editions = within(select).getByRole('option', { name: /Frank Herbert/ });
+    Object.assign(select.parentElement!, { scrollIntoView: vi.fn() });
+    fireEvent.change(select, { target: { value: (editions as HTMLOptionElement).value } });
+    expect(listWords().sort()).toEqual(['sandworm', 'spice']);
+  });
+
+  it('keeps a selected edition filtered when a new lookup supplies its author', () => {
+    const older = entry('sandworm', {});
+    const unrelated = entry('story', {
+      occurrences: [{ bookHash: 'fairy', bookTitle: 'Fairy Tales', sentence: 'A story.', at: 11 }],
+    });
+    seed([older, unrelated]);
+    render(<VocabularyView />);
+    const picker = screen.getByRole('combobox', { name: 'Book' });
+    Object.assign(picker.parentElement!, { scrollIntoView: vi.fn() });
+    fireEvent.change(picker, { target: { value: 'd' } });
+    expect(listWords()).toEqual(['sandworm']);
+
+    const complete = entry('spice', {
+      occurrences: [
+        {
+          bookHash: 'd',
+          bookTitle: 'Dune',
+          bookAuthor: 'Frank Herbert',
+          sentence: 'The spice.',
+          at: 12,
+        },
+      ],
+    });
+    act(() => seed([older, unrelated, complete]));
+    expect(listWords()).toEqual(['spice', 'sandworm']);
+  });
+
   it('brings the book chip fully into view before its picker opens', () => {
     // The chip sits last in a sideways-scrolling row; its picker lines up with
     // the chip's edge, so a half-hidden chip opens a half-hidden picker.
@@ -259,37 +495,52 @@ describe('VocabularyView', () => {
     expect(scrollIntoView.mock.contexts[0]).toBe(select.parentElement);
   });
 
-  it('offers a language filter only when words span languages', () => {
+  const languageTab = (name: RegExp) =>
+    within(screen.getByRole('group', { name: 'Language' })).getByRole('button', { name });
+
+  it('puts language tabs with word counts above the filters only when words span languages', () => {
     render(<VocabularyView />);
-    expect(screen.queryByRole('combobox', { name: 'Language' })).toBeNull();
+    expect(screen.queryByRole('group', { name: 'Language' })).toBeNull();
     cleanup();
     seed([
       entry('sandworm', {}),
-      entry('haus', { id: 'de:haus', lang: 'de' }),
+      entry('haus', { id: 'de:haus', lang: 'de', state: 'learning' }),
       entry('baum', { id: 'de:baum', lang: 'de' }),
     ]);
     render(<VocabularyView />);
-    fireEvent.change(screen.getByRole('combobox', { name: 'Language' }), {
-      target: { value: 'de' },
-    });
+    const tabs = screen.getByRole('group', { name: 'Language' });
+    expect(
+      within(tabs)
+        .getAllByRole('button')
+        .map((b) => b.textContent),
+    ).toEqual(['All3', 'English1', 'German2']);
+    const filters = screen.getByRole('group', { name: 'Filter' });
+    expect(tabs.compareDocumentPosition(filters) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(within(filters).queryByRole('combobox', { name: 'Language' })).toBeNull();
+
+    fireEvent.click(languageTab(/^German/));
+    expect(languageTab(/^German/).getAttribute('aria-pressed')).toBe('true');
     expect(listWords()).toEqual(['haus', 'baum']);
+    // The status chips count within the language; the tabs keep their totals.
+    expect(screen.getByRole('button', { name: /^Learning/ }).textContent).toBe('Learning1');
+    fireEvent.click(screen.getByRole('button', { name: /^Learning/ }));
+    expect(listWords()).toEqual(['haus']);
+    expect(languageTab(/^English/).textContent).toBe('English1');
+    fireEvent.click(languageTab(/^All/));
+    expect(listWords()).toEqual(['haus']);
   });
 
   it('drops the language filter when its last word is deleted', () => {
     seed([entry('sandworm', {}), entry('haus', { id: 'de:haus', lang: 'de' })]);
     render(<VocabularyView />);
-    fireEvent.change(screen.getByRole('combobox', { name: 'Language' }), {
-      target: { value: 'de' },
-    });
+    fireEvent.click(languageTab(/^German/));
     expect(listWords()).toEqual(['haus']);
     act(() => useVocabularyStore.getState().remove('de:haus'));
-    expect(screen.queryByRole('combobox', { name: 'Language' })).toBeNull();
+    expect(screen.queryByRole('group', { name: 'Language' })).toBeNull();
     expect(listWords()).toEqual(['sandworm']);
     // A German word coming back (a Sync pull) doesn't turn the filter back on.
     act(() => useVocabularyStore.getState().importWords([{ word: 'baum', lang: 'de' }]));
-    expect((screen.getByRole('combobox', { name: 'Language' }) as HTMLSelectElement).value).toBe(
-      '',
-    );
+    expect(languageTab(/^All/).getAttribute('aria-pressed')).toBe('true');
     expect(listWords()).toEqual(expect.arrayContaining(['sandworm', 'baum']));
   });
 
@@ -756,6 +1007,44 @@ describe('VocabularyView Anki link', () => {
       expect(save).toHaveBeenCalled();
       expect(screen.queryByRole('region', { name: 'Dictionary for Anki Cards' })).toBeNull();
       save.mockRestore();
+    });
+
+    it("puts the chosen dictionary's entry on every card of the file export without AnkiDroid", async () => {
+      appService.isAndroidApp = false;
+      renderWithMenu();
+      openMenu('Export');
+      fireEvent.click(screen.getByRole('menuitem', { name: /Dictionary for Anki Cards/ }));
+      const panel = await screen.findByRole('region', { name: 'Dictionary for Anki Cards' });
+      // There is no Sync here to describe.
+      expect(
+        within(panel).getByText(
+          "Export to Anki puts this dictionary's entry on the back of each card",
+        ),
+      ).toBeTruthy();
+      fireEvent.click(within(panel).getByRole('button', { name: 'Cancel' }));
+      // No dictionary chosen yet: the file is written without looking anything up.
+      openMenu('Export');
+      fireEvent.click(screen.getByRole('menuitem', { name: /Export to Anki/ }));
+      await waitFor(() => expect(saveFile).toHaveBeenCalledTimes(1));
+      expect(lookups).toEqual([]);
+
+      choose('stardict:collins');
+      openMenu('Export');
+      fireEvent.click(screen.getByRole('menuitem', { name: /Export to Anki/ }));
+      await waitFor(() => expect(saveFile).toHaveBeenCalledTimes(2));
+      const [, content] = saveFile.mock.calls[1] as unknown as [string, string];
+      const backs = content
+        .split('\n')
+        .slice(5, -1)
+        .map((line) => line.split('\t')[1]);
+      expect(backs).toEqual(
+        ['spice', 'sandworm', 'ball'].map(
+          (word) =>
+            `${word === 'spice' ? '香料<br>' : ''}<small>Dune</small>` +
+            `<hr><div style="text-align:start;font-size:0.85em"><p>${word} def</p></div>`,
+        ),
+      );
+      expect(anki.ankiStatus).not.toHaveBeenCalled();
     });
   });
 

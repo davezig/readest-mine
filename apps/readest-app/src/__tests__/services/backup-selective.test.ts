@@ -74,6 +74,7 @@ describe('selective backups (#7752)', () => {
     expect(result).toEqual({
       booksAdded: 0,
       booksUpdated: 0,
+      filesSkipped: 0,
       libraryRestored: false,
       settingsRestored: true,
     });
@@ -93,10 +94,11 @@ describe('selective backups (#7752)', () => {
     expect(result).toEqual({
       booksAdded: 1,
       booksUpdated: 0,
+      filesSkipped: 0,
       libraryRestored: true,
       settingsRestored: false,
     });
-    expect(target.saveLibraryBooks).toHaveBeenCalledWith([book]);
+    expect(target.saveLibraryBooks).toHaveBeenCalledWith([book], { overwrite: true });
     expect(target.saveSettings).not.toHaveBeenCalled();
   });
 

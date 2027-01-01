@@ -16,6 +16,12 @@ export interface XRayQuote {
   cfi: string;
 }
 
+/** Text that opens with a quotation mark of its own, which then shows only that one. */
+export const QUOTED = /^[“"‘'«»„‚「『]/;
+
+/** A quote or a mention as shown, in quotation marks. */
+export const inQuotes = (text: string) => (QUOTED.test(text) ? text : `“${text}”`);
+
 export interface XRayFact {
   key: string;
   value: string;
@@ -26,6 +32,8 @@ export interface XRayEntity {
   type: XRayEntityType;
   aliases: string[];
   description: string;
+  /** Of a character, where the book tells. */
+  gender?: 'female' | 'male';
   facts: XRayFact[];
   quotes: XRayQuote[];
 }

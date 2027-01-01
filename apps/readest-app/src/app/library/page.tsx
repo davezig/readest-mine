@@ -6,18 +6,22 @@ import clsx from 'clsx';
 import * as React from 'react';
 import { MdChevronRight } from 'react-icons/md';
 import { useState, useRef, useEffect, Suspense, useCallback } from 'react';
+import dynamic from 'next/dynamic';
 import { ReadonlyURLSearchParams, useSearchParams } from 'next/navigation';
 
-import { Book, BooksGroup, type LibrarySearchConfig } from '@/types/book';
+import { Book, type BookNote, BooksGroup, type LibrarySearchConfig } from '@/types/book';
 import { AppService, DeleteAction } from '@/types/system';
 import {
   buildBookLookupIndex,
   collectKnownSourcePaths,
+  getWatchedFolderExtensions,
+  getWatchedFolderMinSizeBytes,
   isInHiddenDir,
   normalizeFilePathForIndex,
   selectNewImportableFiles,
   toWatchedFolderImports,
 } from '@/services/bookService';
+import { getWatchedFolderGroupName } from '@/services/watchedFolderGroups';
 import { debounce } from '@/utils/debounce';
 import { createSerialRunner, runWithConcurrency } from '@/utils/concurrency';
 import { createThrottledCheckpoint } from '@/utils/checkpoint';
@@ -27,14 +31,14 @@ import type { LibrarySearchTarget } from '@/types/book';
 import { navigateToLibrary, navigateToReader } from '@/utils/nav';
 import { splitLibraryOpenIds } from '@/utils/audiobook';
 import { listFormater, markBookDeleted } from '@/utils/book';
-import { getImportErrorMessage } from '@/services/errors';
-import { ingestFile } from '@/services/ingestService';
+import { BookFileNotFoundError, getImportErrorMessage, ImportError } from '@/services/errors';
+import { ingestFile, queueBookUpload } from '@/services/ingestService';
 import { saveBookMetadataEdit } from '@/services/bookMetadataEdit';
 import { eventDispatcher } from '@/utils/event';
 import { transferManager } from '@/services/transferManager';
 import { purgeCloudBookData } from '@/services/purgeCloudBookData';
 import { isReadestCloudStorageActive } from '@/services/sync/cloudSyncProvider';
-import { getFilename, getFolderImportGroupName, joinScannedPath } from '@/utils/path';
+import { getFilename, joinScannedPath } from '@/utils/path';
 import {
   extractCollectionPack,
   isReadestPackFile,
@@ -50,9 +54,11 @@ import { useEnv } from '@/context/EnvContext';
 import { useAuth } from '@/context/AuthContext';
 import { useThemeStore } from '@/store/themeStore';
 import { useTranslation } from '@/hooks/useTranslation';
+import { useShallow } from 'zustand/react/shallow';
 import { useLibraryStore } from '@/store/libraryStore';
 import { useSettingsStore } from '@/store/settingsStore';
 import { useResponsiveSize } from '@/hooks/useResponsiveSize';
+import { useLibraryGamepad } from './hooks/useLibraryGamepad';
 import { useLibraryRefresh } from './hooks/useLibraryRefresh';
 import { useTheme } from '@/hooks/useTheme';
 import { useUICSS } from '@/hooks/useUICSS';
@@ -62,11 +68,12 @@ import { useLibraryFileSync } from './hooks/useLibraryFileSync';
 import { useBookTransferActions } from './hooks/useBookTransferActions';
 import { useAbsOfflineDownload } from './hooks/useAbsOfflineDownload';
 import { useAutoImportFolders } from './hooks/useAutoImportFolders';
+import { isBookDetailsPinned, useCanPinBookDetails } from './hooks/useBookTap';
 import { useInboxDrainer } from '@/hooks/useInboxDrainer';
 import { useBookDataStore } from '@/store/bookDataStore';
 import { useTransferStore } from '@/store/transferStore';
 import { useBackgroundTexture } from '@/hooks/useBackgroundTexture';
-import { getLibraryViewSettings } from '@/helpers/settings';
+import { getLibraryViewSettings, saveSysSettings } from '@/helpers/settings';
 import { useAppUrlIngress } from '@/hooks/useAppUrlIngress';
 import { useOpenWithBooks } from '@/hooks/useOpenWithBooks';
 import { useOpenLaunchLinks } from '@/hooks/useOpenLaunchLinks';
@@ -83,6 +90,8 @@ import {
   useFileSelector,
 } from '@/hooks/useFileSelector';
 import { lockScreenOrientation, selectDirectory, showFilePicker } from '@/utils/bridge';
+import { isLaunching, notifyLaunchReady } from '@/utils/launchReady';
+import { useAppShellVisible } from '@/context/AppShellContext';
 import { useAndroidPickedBooks } from '@/hooks/useAndroidFilePicker';
 import { requestStoragePermission } from '@/utils/permission';
 import { SUPPORTED_BOOK_EXTS } from '@/services/constants';
@@ -106,7 +115,11 @@ import ReadingStatsDialog from '@/components/stats/ReadingStatsDialog';
 import { VocabularyDialog } from '@/components/vocabulary/VocabularyDialog';
 import { KeyboardShortcutsHelp } from '@/components/KeyboardShortcutsHelp';
 import LocalSendManager from '@/components/localsend/LocalSendManager';
-import { BookDetailModal } from '@/components/metadata';
+import ComicPreview from './components/ComicPreview';
+import { useOpenBook } from './hooks/useOpenBook';
+import ComicFolder from './components/ComicFolder';
+import { BookDetails, BookDetailSidebar, type MetadataValueType } from '@/components/metadata';
+import { getDirFromUILanguage } from '@/utils/rtl';
 import { UpdaterWindow } from '@/components/UpdaterWindow';
 import { CatalogDialog } from './components/OPDSDialog';
 import { FeedsView } from './components/feeds/FeedsView';
@@ -117,10 +130,18 @@ import { MigrateDataWindow } from './components/MigrateDataWindow';
 import { BackupWindow } from './components/BackupWindow';
 import { CacheManagerWindow } from './components/CacheManagerWindow';
 import { useDragDropImport } from './hooks/useDragDropImport';
-import { useTransferQueue } from '@/hooks/useTransferQueue';
+import { useTransferManager } from '@/hooks/useTransferQueue';
+import { useKeepOffline } from '@/hooks/useKeepOffline';
+import { useAudioDownloadResume } from './hooks/useAudioDownloadResume';
 import { useAppRouter } from '@/hooks/useAppRouter';
 import { Toast } from '@/components/Toast';
-import { createBookGroups, findGroupById, getBreadcrumbs } from './utils/libraryUtils';
+import {
+  canRemoveFromDeviceOnly,
+  createBookGroups,
+  findGroupById,
+  getBreadcrumbs,
+  getCalibreGroupColumns,
+} from './utils/libraryUtils';
 import Spinner from '@/components/Spinner';
 import LibraryHeader from './components/LibraryHeader';
 import Bookshelf from './components/Bookshelf';
@@ -131,6 +152,12 @@ import ImportFromFolderDialog, {
   ImportFromFolderResult,
 } from './components/ImportFromFolderDialog';
 import WebSourcesDialog from './components/WebSourcesDialog';
+import {
+  findNovel,
+  saveNovelUpdate,
+  withNovelPrefix,
+  type NovelUpdate,
+} from '@/services/novel/novelUpdate';
 import ImportNovelDialog from './components/ImportNovelDialog';
 import ImportPastedTextDialog from './components/ImportPastedTextDialog';
 import NowPlayingBar from './components/NowPlayingBar';
@@ -141,12 +168,13 @@ import useShortcuts from '@/hooks/useShortcuts';
 import { useReplicaPull } from '@/hooks/useReplicaPull';
 import { useCustomFonts } from '@/hooks/useCustomFonts';
 import DropIndicator from '@/components/DropIndicator';
-import SettingsDialog from '@/components/settings/SettingsDialog';
 import ModalPortal from '@/components/ModalPortal';
 import TransferQueuePanel from './components/TransferQueuePanel';
 
-/** Skip tiny non-book artifacts during folder auto-scan (matches the manual import dialog default). */
-const AUTO_IMPORT_MIN_SIZE_BYTES = 20 * 1024;
+// Loaded when it opens: it brings the AI providers, highlight.js and the Notion export with it.
+const SettingsDialog = dynamic(() => import('@/components/settings/SettingsDialog'), {
+  ssr: false,
+});
 
 const IMPORT_CONCURRENCY = 4;
 // How often the library index is persisted during a long import (#5601). A
@@ -159,6 +187,7 @@ const IMPORT_CHECKPOINT_INTERVAL_MS = 15 * 1000;
 // index over the same live library array, so overlapping runs re-import the
 // same files as duplicate rows (#5601).
 const enqueueImportRun = createSerialRunner();
+let importNeedsSave = false;
 const LIBRARY_SEARCH_MODES: LibrarySearchConfig['mode'][] = [
   'contains',
   'whole-words',
@@ -220,9 +249,12 @@ const LibraryPageWithSearchParams = () => {
   return <LibraryPageContent searchParams={searchParams} />;
 };
 
+type ImportFile = SelectedFile & { booknotes?: BookNote[] };
+
 const LibraryPageContent = ({ searchParams }: { searchParams: ReadonlyURLSearchParams | null }) => {
   const router = useAppRouter();
   const { envConfig, appService } = useEnv();
+  const appShellVisible = useAppShellVisible();
   const { token, user } = useAuth();
   const {
     library: libraryBooks,
@@ -240,10 +272,35 @@ const LibraryPageContent = ({ searchParams }: { searchParams: ReadonlyURLSearchP
     checkPendingLaunchLink,
     setCheckOpenWithBooks,
     setCheckLastOpenBooks,
-  } = useLibraryStore();
+  } = useLibraryStore(
+    // Only the fields read here: a whole-store read re-rendered the page, and
+    // so every card on the shelf, on each cover thumbnail (#8489).
+    useShallow((s) => ({
+      library: s.library,
+      libraryLoaded: s.libraryLoaded,
+      isSyncing: s.isSyncing,
+      isPullingLibrary: s.isPullingLibrary,
+      syncProgress: s.syncProgress,
+      updateBook: s.updateBook,
+      updateBooks: s.updateBooks,
+      setLibrary: s.setLibrary,
+      getGroupId: s.getGroupId,
+      getGroupName: s.getGroupName,
+      checkOpenWithBooks: s.checkOpenWithBooks,
+      checkLastOpenBooks: s.checkLastOpenBooks,
+      checkPendingLaunchLink: s.checkPendingLaunchLink,
+      setCheckOpenWithBooks: s.setCheckOpenWithBooks,
+      setCheckLastOpenBooks: s.setCheckLastOpenBooks,
+    })),
+  );
   const _ = useTranslation();
   const { selectFiles } = useFileSelector(appService, _);
-  const { safeAreaInsets: insets, isRoundedWindow } = useThemeStore();
+  const {
+    safeAreaInsets: insets,
+    isRoundedWindow,
+    systemUIVisible,
+    statusBarHeight,
+  } = useThemeStore();
   const { clearBookData } = useBookDataStore();
   const { settings, setSettings, saveSettings } = useSettingsStore();
   const { isSettingsDialogOpen, setSettingsDialogOpen } = useSettingsStore();
@@ -252,6 +309,8 @@ const LibraryPageContent = ({ searchParams }: { searchParams: ReadonlyURLSearchP
   // transfer progress tick (~10/sec per active upload), freezing the app
   // during a bulk cloud upload (issue #5047).
   const isTransferQueueOpen = useTransferStore((state) => state.isTransferQueueOpen);
+
+  useLibraryGamepad();
 
   // Library page pulls user replicas (dictionaries, custom fonts,
   // background textures, OPDS catalogs, Audiobookshelf servers, custom
@@ -291,6 +350,12 @@ const LibraryPageContent = ({ searchParams }: { searchParams: ReadonlyURLSearchP
   // immediately. This prevents `showBookshelf` from briefly being false on
   // remount, which used to flash a placeholder before `initLibrary` finished.
   const [libraryLoaded, setLibraryLoaded] = useState(() => libraryBooks.length > 0);
+  // An e-ink launch keeps the page hidden until its shelves are up, so the
+  // loading dots give way to the whole library at once, not to its header.
+  const [shelfRendered, setShelfRendered] = useState(false);
+  const handleShelfRendered = useCallback(() => {
+    if (isLaunching()) setShelfRendered(true);
+  }, []);
   const [isSelectMode, setIsSelectMode] = useState(false);
   const [isSelectAll, setIsSelectAll] = useState(false);
   const [isSelectNone, setIsSelectNone] = useState(false);
@@ -306,6 +371,7 @@ const LibraryPageContent = ({ searchParams }: { searchParams: ReadonlyURLSearchP
   const librarySearchTargetRef = useRef(librarySearchTarget);
   const librarySearchConfigRef = useRef(librarySearchConfig);
   const [showDetailsBook, setShowDetailsBook] = useState<Book | null>(null);
+  const [detailsPanel, setDetailsPanel] = useState<HTMLDivElement | null>(null);
   const [failedImportsModal, setFailedImportsModal] = useState<FailedImport[] | null>(null);
   // "Import from folder" dialog state. Held as a small object rather
   // than a boolean because we need a default starting directory to seed
@@ -321,14 +387,14 @@ const LibraryPageContent = ({ searchParams }: { searchParams: ReadonlyURLSearchP
   } | null>(null);
   const [currentGroupPath, setCurrentGroupPath] = useState<string | undefined>(undefined);
   const [currentVirtualGroup, setCurrentVirtualGroup] = useState<{
-    groupBy:
-      | typeof LibraryGroupByType.Series
-      | typeof LibraryGroupByType.Author
-      | typeof LibraryGroupByType.Tag
-      | typeof LibraryGroupByType.Subject
-      | typeof LibraryGroupByType.Status;
+    groupBy: Exclude<
+      LibraryGroupByType,
+      typeof LibraryGroupByType.None | typeof LibraryGroupByType.Group
+    >;
     groupName: string;
     localized?: boolean;
+    columnName?: string;
+    books?: Book[];
   } | null>(null);
   // Direct (non-queued) download progress, keyed by book hash. Entries are
   // added and removed by useBookTransferActions, its only writer.
@@ -339,12 +405,10 @@ const LibraryPageContent = ({ searchParams }: { searchParams: ReadonlyURLSearchP
   const isInitiating = useRef(false);
 
   const iconSize = useResponsiveSize(18);
+  const canPinDetails = useCanPinBookDetails();
   const viewSettings = settings.globalViewSettings;
   const demoBooks = useDemoBooks();
-  const scrollRef = useRef<HTMLDivElement | null>(null);
-  const handleScrollerRef = useCallback((el: HTMLDivElement | null) => {
-    scrollRef.current = el;
-  }, []);
+  const [scroller, setScroller] = useState<HTMLDivElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const pageRef = useRef<HTMLDivElement>(null);
   // Tracks paths that failed to import in this session so auto-import does not
@@ -355,21 +419,6 @@ const LibraryPageContent = ({ searchParams }: { searchParams: ReadonlyURLSearchP
   // whole state file on the main thread, so grant once, not on every focus
   // scan (issue #5494).
   const autoImportGrantedFoldersRef = useRef<Set<string>>(new Set());
-
-  const getScrollKey = (group: string) => `library-scroll-${group || 'all'}`;
-
-  const saveScrollPosition = (group: string) => {
-    if (scrollRef.current) {
-      sessionStorage.setItem(getScrollKey(group), scrollRef.current.scrollTop.toString());
-    }
-  };
-
-  const restoreScrollPosition = useCallback((group: string) => {
-    const savedPosition = sessionStorage.getItem(getScrollKey(group));
-    if (savedPosition && scrollRef.current) {
-      scrollRef.current.scrollTop = parseInt(savedPosition, 10);
-    }
-  }, []);
 
   useTheme({ systemUIVisible: true, appThemeColor: 'base-200' });
   useUICSS();
@@ -401,14 +450,16 @@ const LibraryPageContent = ({ searchParams }: { searchParams: ReadonlyURLSearchP
   useOpenDeviceLink();
   useClipUrlIngress();
   useWebBrowserDownloads();
-  useTransferQueue(libraryLoaded);
+  useTransferManager(libraryLoaded);
+  useKeepOffline(libraryLoaded);
+  useAudioDownloadResume();
 
   const { pullLibrary, pushLibrary } = useBooksSync();
   // Library-scoped auto-sync for the active third-party cloud provider (WebDAV /
   // Google Drive): keeps library.json current on import / delete / book-close,
   // parity with useBooksSync. No-op when no provider is enabled.
   useLibraryFileSync();
-  useLibraryRefresh(scrollRef, pullLibrary);
+  useLibraryRefresh(scroller, pullLibrary);
   useInboxDrainer();
   const { isDragging } = useDragDropImport();
   useShortcuts({
@@ -455,7 +506,7 @@ const LibraryPageContent = ({ searchParams }: { searchParams: ReadonlyURLSearchP
     window.history.replaceState(null, '', cleanHref);
   }, [searchParams]);
 
-  // Unified navigation function that handles scroll position and direction.
+  // Unified group navigation; also sets the navigation direction.
   // Workaround for a Next.js 16.2 static-export regression: navigating to a
   // same-pathname URL with an empty search string causes `router.replace()`
   // to silently no-op (e.g. `/library?group=foo` -> `/library`), which broke
@@ -469,9 +520,6 @@ const LibraryPageContent = ({ searchParams }: { searchParams: ReadonlyURLSearchP
     (targetGroup: string, shelfId?: string) => {
       const params = new URLSearchParams(window.location.search);
       const currentGroup = params.get('group') || '';
-
-      // Save current scroll position BEFORE navigation
-      saveScrollPosition(currentGroup);
 
       // Detect and set navigation direction
       const direction = currentGroup && !targetGroup ? 'back' : 'forward';
@@ -540,18 +588,24 @@ const LibraryPageContent = ({ searchParams }: { searchParams: ReadonlyURLSearchP
   useEffect(() => {
     if (appService?.hasWindow) {
       const currentWebview = getCurrentWebview();
-      const unlisten = currentWebview.listen('close-reader-window', async () => {
-        // Reader windows are independent Tauri webviews with their own
-        // libraryStore instance — progress / readingStatus / move-to-front
-        // updates from the reader window do NOT propagate to this main
-        // window's store. Reload from disk so the library reflects the
-        // changes the reader just persisted.
+      // Reader windows are webviews with stores of their own: what they saved
+      // is reloaded from disk.
+      const reload = async () => {
         const appService = await envConfig.getAppService();
-        const settings = await appService.loadSettings();
-        const library = await appService.loadLibraryBooks();
-        setSettings(settings);
-        setLibrary(library);
-      });
+        setSettings(await appService.loadSettings());
+        // Imports show books before saving them, so the shelf waits for both.
+        // If an import's final save failed, retry it before replacing the shelf.
+        await enqueueImportRun(async () => {
+          if (importNeedsSave) {
+            await appService.saveLibraryBooks(useLibraryStore.getState().library);
+            importNeedsSave = false;
+          }
+          setLibrary(await appService.loadLibraryBooks());
+        });
+      };
+      const unlisten = currentWebview.listen('close-reader-window', () =>
+        reload().catch((error) => console.error('Failed to reload library:', error)),
+      );
       return () => {
         unlisten.then((fn) => fn());
       };
@@ -780,6 +834,7 @@ const LibraryPageContent = ({ searchParams }: { searchParams: ReadonlyURLSearchP
     const hasCachedLibrary = libraryLoadedFromDisk;
     const loadingTimeout = hasCachedLibrary ? null : setTimeout(() => setLoading(true), 500);
     const initLibrary = async () => {
+      const filesBefore = window.OPEN_WITH_FILES;
       const appService = await envConfig.getAppService();
       const settings = await appService.loadSettings();
       setSettings(settings);
@@ -820,11 +875,15 @@ const LibraryPageContent = ({ searchParams }: { searchParams: ReadonlyURLSearchP
       if (checkOpenWithBooks) {
         opened = await handleOpenWithBooks(appService, library);
       }
-      setCheckOpenWithBooks(opened);
-      if (!opened && checkLastOpenBooks && settings.openLastBooks) {
-        opened = await handleOpenLastBooks(appService, settings.lastOpenBooks, library);
+      // A file that arrived during this load is for the next one, which
+      // `useOpenWithBooks` starts with a new URL.
+      if (window.OPEN_WITH_FILES === filesBefore) {
+        setCheckOpenWithBooks(opened);
+        if (!opened && checkLastOpenBooks && settings.openLastBooks) {
+          opened = await handleOpenLastBooks(appService, settings.lastOpenBooks, library);
+        }
+        setCheckLastOpenBooks(opened);
       }
-      setCheckLastOpenBooks(opened);
 
       // Skip the redundant setLibrary on the cached path: the store already
       // contains the same array reference, and a no-op set would still
@@ -916,24 +975,12 @@ const LibraryPageContent = ({ searchParams }: { searchParams: ReadonlyURLSearchP
     setLibrarySearchConfig(config);
   }, [searchParams]);
 
-  useEffect(() => {
-    const group = searchParams?.get('group') || '';
-    restoreScrollPosition(group);
-  }, [searchParams, restoreScrollPosition]);
-
   // Track the current virtual group for the navigation header.
   useEffect(() => {
     const groupId = searchParams?.get('group') || '';
     const groupBy = getActiveBookshelfGroupBy(settings, searchParams);
 
-    if (
-      groupId &&
-      (groupBy === LibraryGroupByType.Series ||
-        groupBy === LibraryGroupByType.Author ||
-        groupBy === LibraryGroupByType.Tag ||
-        groupBy === LibraryGroupByType.Subject ||
-        groupBy === LibraryGroupByType.Status)
-    ) {
+    if (groupId && groupBy !== LibraryGroupByType.None && groupBy !== LibraryGroupByType.Group) {
       // Find the group to get its name
       const allGroups = createBookGroups(
         libraryBooks.filter((b) => !b.deletedAt),
@@ -946,6 +993,9 @@ const LibraryPageContent = ({ searchParams }: { searchParams: ReadonlyURLSearchP
           groupBy,
           groupName: targetGroup.displayName || targetGroup.name,
           localized: targetGroup.localized,
+          columnName: getCalibreGroupColumns(targetGroup.books).find((c) => c.value === groupBy)
+            ?.label,
+          books: groupBy === LibraryGroupByType.Series ? targetGroup.books : undefined,
         });
       } else {
         setCurrentVirtualGroup(null);
@@ -973,21 +1023,23 @@ const LibraryPageContent = ({ searchParams }: { searchParams: ReadonlyURLSearchP
   }, [demoBooks, libraryLoaded]);
 
   const importBooks = (
-    files: SelectedFile[],
+    files: ImportFile[],
     groupId?: string,
     options: { silent?: boolean; skipped?: string[] } = {},
   ): Promise<{ failedPaths: string[]; importedCount: number }> =>
     // Whole runs are serialized (see enqueueImportRun); the lookup index is
     // built inside the run so a queued run sees everything the previous one
     // imported.
-    enqueueImportRun(() => importBooksRun(files, groupId, options));
+    enqueueImportRun(() => {
+      setLoading(true);
+      return importBooksRun(files, groupId, options).finally(() => setLoading(false));
+    });
 
   const importBooksRun = async (
-    files: SelectedFile[],
+    files: ImportFile[],
     groupId?: string,
     options: { silent?: boolean; skipped?: string[] } = {},
   ): Promise<{ failedPaths: string[]; importedCount: number }> => {
-    setLoading(true);
     const { library } = useLibraryStore.getState();
     // Build the lookup index ONCE per import batch so each book lookup is
     // O(1) instead of O(n) over the existing library. importBook also keeps
@@ -1023,7 +1075,7 @@ const LibraryPageContent = ({ searchParams }: { searchParams: ReadonlyURLSearchP
 
     // A pack expands into its books, which land in their own groups unless the
     // import already targets a group.
-    const effectiveFiles: (SelectedFile & { packGroupName?: string })[] = [];
+    const effectiveFiles: (ImportFile & { packGroupName?: string })[] = [];
     for (const selectedFile of files) {
       const fileName = selectedFile.name || selectedFile.file?.name || selectedFile.path || '';
       if (appService && isReadestPackFile(fileName)) {
@@ -1049,9 +1101,10 @@ const LibraryPageContent = ({ searchParams }: { searchParams: ReadonlyURLSearchP
       effectiveFiles.push(selectedFile);
     }
 
+    /** Import a file and return the rows to save. */
     const processFile = async (
       selectedFile: (typeof effectiveFiles)[number],
-    ): Promise<Book | null> => {
+    ): Promise<Book[] | null> => {
       const file = selectedFile.file || selectedFile.path;
       if (!file) return null;
       if (!appService) return null;
@@ -1073,7 +1126,11 @@ const LibraryPageContent = ({ searchParams }: { searchParams: ReadonlyURLSearchP
           getGroupName,
         );
         if (resolvedGroupId === undefined && path && basePath) {
-          resolvedGroupName = getFolderImportGroupName(path, basePath);
+          resolvedGroupName = getWatchedFolderGroupName(
+            path,
+            basePath,
+            useSettingsStore.getState().settings.autoImportFolderGroups,
+          );
           resolvedGroupId = getGroupId(resolvedGroupName);
         }
         // Read settings from the store at call-time rather than the
@@ -1086,19 +1143,22 @@ const LibraryPageContent = ({ searchParams }: { searchParams: ReadonlyURLSearchP
         // `externalLibraryFolders` and incorrectly fall back to copy
         // mode. Pulling the latest snapshot from zustand fixes this.
         const liveSettings = useSettingsStore.getState().settings;
+        const retired: Book[] = [];
         const book = await ingestFile(
           {
             file,
             books: library,
             lookupIndex,
+            retired,
             groupId: resolvedGroupId,
             groupName: resolvedGroupName,
+            booknotes: selectedFile.booknotes,
           },
           { appService, settings: liveSettings, isLoggedIn: !!user, appBooksPrefix },
         );
         if (!book) return null;
         successfulImports.push(book.title);
-        return book;
+        return [...retired, book];
       } catch (error) {
         const filename = typeof file === 'string' ? file : file.name;
         if (typeof file === 'string') failedPaths.push(file);
@@ -1127,16 +1187,18 @@ const LibraryPageContent = ({ searchParams }: { searchParams: ReadonlyURLSearchP
     // longer stalls three finished siblings, and each completed book streams
     // into the store immediately so the shelf renders incrementally.
     await runWithConcurrency(effectiveFiles, IMPORT_CONCURRENCY, async (selectedFile) => {
-      const book = await processFile(selectedFile);
-      if (book) {
-        await updateBooks(envConfig, [book], { skipSave: true });
+      const rows = await processFile(selectedFile);
+      if (rows) {
+        await updateBooks(envConfig, rows, { skipSave: true });
         checkpoint.touch();
       }
     });
 
     // Persist whatever the last checkpoint hasn't covered.
     if (successfulImports.length > 0) {
+      importNeedsSave = true;
       await checkpoint.flush();
+      importNeedsSave = false;
     }
 
     pushLibrary();
@@ -1167,7 +1229,6 @@ const LibraryPageContent = ({ searchParams }: { searchParams: ReadonlyURLSearchP
       });
     }
 
-    setLoading(false);
     return { failedPaths, importedCount: successfulImports.length };
   };
 
@@ -1189,9 +1250,13 @@ const LibraryPageContent = ({ searchParams }: { searchParams: ReadonlyURLSearchP
     const existingPaths = collectKnownSourcePaths(library, osPlatform);
     for (const key of autoImportFailedPathsRef.current) existingPaths.add(key);
     const newFiles: SelectedFile[] = [];
-    const watchedExts = SUPPORTED_BOOK_EXTS.filter((ext) => ext !== 'rbooks');
+    // Read from the live store: the scan that follows a dialog import can run
+    // before this closure sees the filters that import just recorded.
+    const { autoImportFolderFormats: formatsByFolder, autoImportFolderMinSizes: minSizesByFolder } =
+      useSettingsStore.getState().settings;
     for (const folder of folders) {
       try {
+        const watchedExts = getWatchedFolderExtensions(folder, formatsByFolder);
         if (!autoImportGrantedFoldersRef.current.has(folder)) {
           await appService.allowPathsInScopes?.([folder], true);
           autoImportGrantedFoldersRef.current.add(folder);
@@ -1205,7 +1270,7 @@ const LibraryPageContent = ({ searchParams }: { searchParams: ReadonlyURLSearchP
           }));
         const fresh = selectNewImportableFiles(entries, {
           extensions: watchedExts,
-          minSizeBytes: AUTO_IMPORT_MIN_SIZE_BYTES,
+          minSizeBytes: getWatchedFolderMinSizeBytes(folder, minSizesByFolder),
           existingPaths,
           osPlatform,
         });
@@ -1261,6 +1326,9 @@ const LibraryPageContent = ({ searchParams }: { searchParams: ReadonlyURLSearchP
     updateBook,
     setBooksTransferProgress,
   );
+
+  const [preview, setPreview] = useState<Book>();
+  const { openBook } = useOpenBook({ setLoading, handleBookDownload });
 
   const handleBookDelete = (deleteAction: DeleteAction) => {
     return async (book: Book, syncBooks = true) => {
@@ -1340,6 +1408,15 @@ const LibraryPageContent = ({ searchParams }: { searchParams: ReadonlyURLSearchP
     };
   };
 
+  const removeLocalCopies = async (books: Book[]) => {
+    for (const { hash } of books) {
+      // A sync may have changed the book since, or removed its copy.
+      const book = useLibraryStore.getState().getBookByHash(hash);
+      if (book && canRemoveFromDeviceOnly(book)) await handleBookDelete('local')(book, false);
+    }
+    pushLibrary();
+  };
+
   // Audiobookshelf offline downloads (#6256): the shelf's context menu asks
   // through events so the handlers need not be threaded through every shelf.
   // Removing the copy is "Remove from Device Only".
@@ -1372,8 +1449,12 @@ const LibraryPageContent = ({ searchParams }: { searchParams: ReadonlyURLSearchP
   const handleUpdateMetadata = (book: Book, metadata: BookMetadata, tags: string[]) =>
     saveBookMetadataEdit(envConfig, book, metadata, tags, !!user);
 
-  const handleMetadataValueClick = (type: 'tag' | 'subject', value: string) => {
-    const groupBy = type === 'tag' ? LibraryGroupByType.Tag : LibraryGroupByType.Subject;
+  const handleMetadataValueClick = (type: MetadataValueType, value: string) => {
+    const groupBy = {
+      tag: LibraryGroupByType.Tag,
+      subject: LibraryGroupByType.Subject,
+      author: LibraryGroupByType.Author,
+    }[type];
     const targetGroup = createBookGroups(
       libraryBooks.filter((book) => !book.deletedAt),
       groupBy,
@@ -1384,7 +1465,8 @@ const LibraryPageContent = ({ searchParams }: { searchParams: ReadonlyURLSearchP
     params.set('group', targetGroup.id);
     params.delete('shelf');
     params.delete('q');
-    setShowDetailsBook(null);
+    // Pinned, the details stay beside the books they lead to.
+    if (!isBookDetailsPinned(settings)) setShowDetailsBook(null);
     navigateToLibrary(router, params.toString());
   };
 
@@ -1423,18 +1505,64 @@ const LibraryPageContent = ({ searchParams }: { searchParams: ReadonlyURLSearchP
     await importBooks([{ file: book.file }], searchParams?.get('group') || '');
   };
 
-  // The dialog fetches the chapter list and assembles the EPUB itself
-  // (with its own progress/cancel UI) — from here on the built file takes
-  // exactly the local-file import path, same as a clipped page.
-  const handleImportNovelFile = async (file: File) => {
+  const handleImportNovelFile = async (file: File, update?: NovelUpdate) => {
     setIsSelectMode(false);
     const groupId = searchParams?.get('group') || '';
-    await importBooks([{ file }], groupId);
+    if (!update) return (await importBooks([{ file }], groupId)).importedCount > 0;
+    if (!appService) return false;
+    return enqueueImportRun(async () => {
+      setLoading(true);
+      try {
+        const rows = await saveNovelUpdate(
+          appService,
+          () => useLibraryStore.getState().library,
+          file,
+          update,
+        );
+        if (!rows) return false;
+        await updateBooks(envConfig, rows, { skipSave: true });
+        if (user) queueBookUpload(rows[0]!, useSettingsStore.getState().settings);
+        pushLibrary();
+        return true;
+      } finally {
+        setLoading(false);
+      }
+    });
   };
 
   const handleImportPastedText = async (file: File) => {
     setIsSelectMode(false);
     const { importedCount } = await importBooks([{ file }], getImportTargetGroupId());
+    return importedCount > 0;
+  };
+
+  const handleMergeBooks = async (books: Book[]) => {
+    if (!appService || loading) return;
+    setLoading(true);
+    try {
+      const { mergeEpubs } = await import('@/services/mergeEpubs');
+      const merged = await mergeEpubs(appService, books, useSettingsStore.getState().settings, _);
+      const { importedCount } = await importBooks([merged], getImportTargetGroupId());
+      if (importedCount) handleSetSelectMode(false);
+    } catch (error) {
+      console.error('Failed to merge EPUBs:', error);
+      const message =
+        error instanceof BookFileNotFoundError
+          ? _('Book file is not available locally')
+          : error instanceof ImportError
+            ? _(error.message)
+            : _('Failed to merge EPUBs');
+      eventDispatcher.dispatch('toast', { type: 'error', message });
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleImportComicFolder = async (file: File, isReconnect: boolean) => {
+    setIsSelectMode(false);
+    // A reconnected comic stays in the group it is in.
+    const groupId = isReconnect ? undefined : getImportTargetGroupId();
+    const { importedCount } = await importBooks([{ file }], groupId);
     return importedCount > 0;
   };
 
@@ -1702,25 +1830,51 @@ const LibraryPageContent = ({ searchParams }: { searchParams: ReadonlyURLSearchP
    * per the user's per-folder "Auto-import new books from this folder" choice.
    * `flatten` records the same import's "Folder Structure" pick so later scans
    * can group newly-found books exactly like this import did — it is tracked in
-   * a parallel list because only flattened folders need an entry. A no-op when
-   * the folder is already in the desired state. Errors are swallowed — the
-   * import itself still succeeds; we just won't watch (or stop watching) the
-   * folder until the next successful settings write.
+   * a parallel list because only flattened folders need an entry. `extensions`
+   * and `minSizeKB` record the import's ticked formats and "File size larger
+   * than" threshold, so later scans filter the same way; omitted, the folder
+   * keeps the ones it has. A no-op when the folder is already in the desired
+   * state. Errors are swallowed — the import itself still succeeds; we just
+   * won't watch (or stop watching) the folder until the next successful
+   * settings write.
    */
   const setAutoImportFolder = async (
     directory: string,
     enabled: boolean,
     flatten: boolean,
+    extensions?: string[],
+    minSizeKB?: number,
   ): Promise<void> => {
     const target = normalizeRoot(directory);
     if (!target) return;
     const liveSettings = useSettingsStore.getState().settings;
     const existing = liveSettings.autoImportFolders ?? [];
     const existingFlatten = liveSettings.autoImportFlattenFolders ?? [];
-    const present = existing.some((r) => normalizeRoot(r) === target);
+    const entry = existing.find((r) => normalizeRoot(r) === target);
+    const present = entry !== undefined;
     const flattenPresent = existingFlatten.some((r) => normalizeRoot(r) === target);
     const flattenWanted = enabled && flatten;
-    if (enabled === present && flattenWanted === flattenPresent) return;
+    // Keyed by the path as listed in autoImportFolders, which is what the scan
+    // iterates.
+    const folder = entry ?? directory;
+    const formats = { ...liveSettings.autoImportFolderFormats };
+    if (!enabled) delete formats[folder];
+    else if (extensions) formats[folder] = extensions;
+    const formatsChanged =
+      formats[folder]?.join() !== liveSettings.autoImportFolderFormats?.[folder]?.join();
+    const minSizes = { ...liveSettings.autoImportFolderMinSizes };
+    if (!enabled) delete minSizes[folder];
+    else if (minSizeKB !== undefined) minSizes[folder] = minSizeKB;
+    const minSizeChanged = minSizes[folder] !== liveSettings.autoImportFolderMinSizes?.[folder];
+    const groups = { ...liveSettings.autoImportFolderGroups };
+    if (!enabled) delete groups[folder];
+    if (
+      enabled === present &&
+      flattenWanted === flattenPresent &&
+      !formatsChanged &&
+      !minSizeChanged
+    )
+      return;
     // Append only when the folder isn't listed yet: re-adding an existing entry
     // would move it to the end and shuffle the Watched Folders list under the
     // user's finger every time they flip a row's structure.
@@ -1735,6 +1889,9 @@ const LibraryPageContent = ({ searchParams }: { searchParams: ReadonlyURLSearchP
       ...liveSettings,
       autoImportFolders: next,
       autoImportFlattenFolders: nextFlatten,
+      autoImportFolderFormats: formats,
+      autoImportFolderMinSizes: minSizes,
+      autoImportFolderGroups: groups,
     };
     setSettings(nextSettings);
     try {
@@ -1800,7 +1957,13 @@ const LibraryPageContent = ({ searchParams }: { searchParams: ReadonlyURLSearchP
     // checkbox. `result.autoImport` already implies `readInPlace` (the dialog
     // gates it), so registration above has run; unchecking removes the folder
     // from the watched set while leaving it registered as read-in-place.
-    await setAutoImportFolder(result.directory, result.autoImport, result.flatten);
+    await setAutoImportFolder(
+      result.directory,
+      result.autoImport,
+      result.flatten,
+      result.extensions,
+      result.minSizeKB,
+    );
 
     // Re-grant scopes for the directory before scanning. This matters
     // when `result.directory` came from somewhere the dialog plugin
@@ -1986,83 +2149,83 @@ const LibraryPageContent = ({ searchParams }: { searchParams: ReadonlyURLSearchP
 
   const isWebPwa = appService?.appPlatform === 'web' && appService.hasSafeAreaInset;
   const libraryBgClass = viewSettings?.isEink ? 'bg-base-100' : 'bg-base-200';
+  const isLibraryReady =
+    !!appService &&
+    !!insets &&
+    !checkOpenWithBooks &&
+    !checkLastOpenBooks &&
+    !checkPendingLaunchLink;
 
-  if (
-    !appService ||
-    !insets ||
-    checkOpenWithBooks ||
-    checkLastOpenBooks ||
-    checkPendingLaunchLink
-  ) {
-    return <div className={clsx('full-height bg-base-200', isWebPwa && 'fixed inset-0')} />;
+  useEffect(() => {
+    if (isLibraryReady && shelfRendered && appShellVisible) notifyLaunchReady();
+  }, [isLibraryReady, shelfRendered, appShellVisible]);
+
+  useEffect(() => {
+    if (!isLibraryReady || !libraryLoaded || shelfRendered || !isLaunching()) return;
+    const timer = setTimeout(handleShelfRendered, 1500);
+    return () => clearTimeout(timer);
+  }, [isLibraryReady, libraryLoaded, shelfRendered, handleShelfRendered]);
+
+  if (!isLibraryReady) {
+    return (
+      <div
+        className={clsx(
+          'full-height bg-base-200 eink:bg-base-100 launching:bg-transparent',
+          isWebPwa && 'fixed inset-0',
+        )}
+      />
+    );
   }
 
   const showBookshelf = libraryLoaded || libraryBooks.length > 0;
+
+  const isDetailsPinned = !!settings.libraryBookDetailsPinned && canPinDetails;
+  const handleToggleDetailsPin = (keep?: Book) => {
+    // As the Notebook does: unpinned, the details would float over the shelf.
+    // An edit in progress stays, as the dialog.
+    if (isDetailsPinned) setShowDetailsBook(keep ?? null);
+    saveSysSettings(envConfig, 'libraryBookDetailsPinned', !isDetailsPinned);
+  };
+
+  const bookDetailProps = {
+    onPreview: setPreview,
+    onClose: () => setShowDetailsBook(null),
+    onTogglePin: canPinDetails ? handleToggleDetailsPin : undefined,
+    // Pinned with none picked, the shelf's first book is shown: editing it picks it.
+    onEditMetadata: setShowDetailsBook,
+    handleBookUpload,
+    handleBookDownload,
+    handleBookDelete: handleBookDelete('both'),
+    // Readest storage only. A third-party provider mirrors the library, so
+    // removing just its cloud copy is not expressible: the next sync would
+    // upload the still-local book straight back (#5084).
+    handleBookDeleteCloudBackup: isReadestCloudStorageActive(settings)
+      ? handleBookDelete('cloud')
+      : undefined,
+    handleBookDeleteLocalCopy: handleBookDelete('local'),
+    handleBookPurge: handleBookDelete('purge'),
+    handleBookMetadataUpdate: handleUpdateMetadata,
+    handleBookOfflineDownload: isTauriAppPlatform() ? handleBookOfflineDownload : undefined,
+    offlinePremiumLabel,
+    onMetadataValueClick: handleMetadataValueClick,
+  };
+  // The pinned Book Details sits on the end edge and takes its safe-area inset from the shelf.
+  const detailsEdge = getDirFromUILanguage() === 'rtl' ? 'left' : 'right';
+  const shelfInset = (edge: 'left' | 'right') =>
+    isDetailsPinned && edge === detailsEdge ? 0 : insets[edge];
 
   return (
     <div
       ref={pageRef}
       aria-label={_('Your Library')}
       className={clsx(
-        'library-page text-base-content full-height flex select-none flex-col overflow-hidden',
+        // Not `invisible`: the shelf takes focus as it mounts, for a remote's arrow keys.
+        'library-page text-base-content full-height flex select-none flex-col overflow-hidden launching:opacity-0',
         libraryBgClass,
         isWebPwa && 'fixed inset-0',
         appService?.hasRoundedWindow && isRoundedWindow && 'window-border rounded-window',
       )}
     >
-      <div
-        className={clsx('top-0 z-40 w-full', isWebPwa ? ['sticky', libraryBgClass] : 'relative')}
-        role='banner'
-        tabIndex={-1}
-        aria-label={_('Library Header')}
-      >
-        <LibraryHeader
-          isSelectMode={isSelectMode}
-          isSelectAll={isSelectAll}
-          onPullLibrary={pullLibrary}
-          onImportBooksFromFiles={handleImportBooksFromFiles}
-          onImportPastedText={() => setShowImportPastedText(true)}
-          onImportBooksFromDirectory={
-            appService?.canReadExternalDir ? handleImportBooksFromDirectory : undefined
-          }
-          onImportFromWebBrowser={isTauriAppPlatform() ? () => setShowWebSources(true) : undefined}
-          onImportBookFromNovelUrl={
-            isTauriAppPlatform() ? () => setShowImportNovel(true) : undefined
-          }
-          onOpenCatalogManager={handleShowOPDSDialog}
-          onOpenFeeds={handleShowFeeds}
-          onToggleSelectMode={() => handleSetSelectMode(!isSelectMode)}
-          onSelectAll={handleSelectAll}
-          onDeselectAll={handleDeselectAll}
-          searchQuery={librarySearchQuery}
-          searchTarget={librarySearchTarget}
-          searchConfig={librarySearchConfig}
-          onSearchConfigChange={handleSearchConfigChange}
-          onSearchQueryChange={handleSearchQueryChange}
-          onSearchQueryApply={handleSearchQueryApply}
-          onSearchTargetChange={handleSearchTargetChange}
-        />
-        <progress
-          aria-label={_('Library Search Progress')}
-          aria-hidden={librarySearchProgress != null ? 'false' : 'true'}
-          className={clsx(
-            'progress progress-success absolute bottom-0 left-0 right-0 h-1 translate-y-[2px] transition-opacity duration-200 sm:translate-y-[4px]',
-            librarySearchProgress != null ? 'opacity-100' : 'opacity-0',
-          )}
-          value={librarySearchProgress ?? 0}
-          max={100}
-        />
-        <progress
-          aria-label={_('Library Sync Progress')}
-          aria-hidden={isSyncing ? 'false' : 'true'}
-          className={clsx(
-            'progress progress-success absolute bottom-0 left-0 right-0 h-1 translate-y-[2px] transition-opacity duration-200 sm:translate-y-[4px]',
-            isSyncing ? 'opacity-100' : 'opacity-0',
-          )}
-          value={syncProgress * 100}
-          max='100'
-        />
-      </div>
       {(loading || isSyncing || isPullingLibrary) && (
         <div
           className={clsx(
@@ -2074,90 +2237,181 @@ const LibraryPageContent = ({ searchParams }: { searchParams: ReadonlyURLSearchP
           <Spinner loading />
         </div>
       )}
-      {currentGroupPath && (
-        <div
-          className={`transition-all duration-300 ease-in-out ${
-            currentGroupPath ? 'opacity-100' : 'max-h-0 opacity-0'
-          }`}
-        >
-          <div className='flex flex-wrap items-center gap-y-1 px-4 text-base'>
-            <button
-              onClick={() => handleNavigateToPath(undefined)}
-              className='hover:bg-base-300 text-base-content/85 rounded-sm px-2 py-1'
-            >
-              {_('All')}
-            </button>
-            {getBreadcrumbs(currentGroupPath).map((crumb, index, array) => {
-              const isLast = index === array.length - 1;
-              return (
-                <React.Fragment key={index}>
-                  <MdChevronRight size={iconSize} className='text-neutral-content' />
-                  {isLast ? (
-                    <span className='truncate rounded-sm px-2 py-1'>{crumb.name}</span>
-                  ) : (
-                    <button
-                      onClick={() => handleNavigateToPath(crumb.path)}
-                      className='hover:bg-base-300 text-base-content/85 truncate rounded-sm px-2 py-1'
-                    >
-                      {crumb.name}
-                    </button>
-                  )}
-                </React.Fragment>
-              );
-            })}
-          </div>
-        </div>
-      )}
-      {currentVirtualGroup && (
-        <GroupHeader
-          groupBy={currentVirtualGroup.groupBy}
-          groupName={currentVirtualGroup.groupName}
-          localized={currentVirtualGroup.localized}
-        />
-      )}
-      <BookshelvesDialog />
-      {showBookshelf && (
-        <div aria-label={_('Your Bookshelf')} className='flex min-h-0 grow flex-col'>
+      <div className='flex min-h-0 grow'>
+        <div className='flex min-h-0 min-w-0 grow flex-col'>
           <div
-            ref={containerRef}
             className={clsx(
-              'scroll-container drop-zone flex min-h-0 grow flex-col',
-              isDragging && 'drag-over',
+              'top-0 z-40 w-full',
+              isWebPwa ? ['sticky', libraryBgClass] : 'relative',
             )}
-            style={{
-              paddingRight: `${insets.right}px`,
-              paddingLeft: `${insets.left}px`,
-            }}
+            role='banner'
+            tabIndex={-1}
+            aria-label={_('Library Header')}
           >
-            <DropIndicator />
-            <Bookshelf
-              libraryBooks={libraryBooks}
+            <LibraryHeader
               isSelectMode={isSelectMode}
               isSelectAll={isSelectAll}
-              isSelectNone={isSelectNone}
-              onScrollerRef={handleScrollerRef}
-              handleImportBooks={setImportMenuAnchor}
-              handleBookUpload={handleBookUpload}
-              handleBookDownload={handleBookDownload}
-              handleBookDelete={handleBookDelete('both')}
-              handleBookPurge={handleBookDelete('purge')}
-              handleBookDeleteLocalCopy={handleBookDelete('local')}
-              handleSetSelectMode={handleSetSelectMode}
-              handleShowDetailsBook={handleShowDetailsBook}
-              handleLibraryNavigation={handleLibraryNavigation}
-              booksTransferProgress={booksTransferProgress}
-              handlePushLibrary={pushLibrary}
-              onSearchContents={() => handleSearchTargetChange('text')}
-              onSearchProgress={setLibrarySearchProgress}
-              contentSearch={
-                librarySearchTarget === 'text'
-                  ? { query: searchParams?.get('q') ?? '', config: librarySearchConfig }
-                  : null
+              onPullLibrary={pullLibrary}
+              onImportBooksFromFiles={handleImportBooksFromFiles}
+              onImportPastedText={() => setShowImportPastedText(true)}
+              onImportBooksFromDirectory={
+                appService?.canReadExternalDir ? handleImportBooksFromDirectory : undefined
               }
+              onImportFromWebBrowser={
+                isTauriAppPlatform() ? () => setShowWebSources(true) : undefined
+              }
+              onImportBookFromNovelUrl={
+                isTauriAppPlatform() ? () => setShowImportNovel(true) : undefined
+              }
+              onOpenCatalogManager={handleShowOPDSDialog}
+              onOpenFeeds={handleShowFeeds}
+              onToggleSelectMode={() => handleSetSelectMode(!isSelectMode)}
+              onSelectAll={handleSelectAll}
+              onDeselectAll={handleDeselectAll}
+              searchQuery={librarySearchQuery}
+              searchTarget={librarySearchTarget}
+              searchConfig={librarySearchConfig}
+              onSearchConfigChange={handleSearchConfigChange}
+              onSearchQueryChange={handleSearchQueryChange}
+              onSearchQueryApply={handleSearchQueryApply}
+              onSearchTargetChange={handleSearchTargetChange}
+            />
+            <progress
+              aria-label={_('Library Search Progress')}
+              aria-hidden={librarySearchProgress != null ? 'false' : 'true'}
+              className={clsx(
+                'progress progress-success absolute bottom-0 left-0 right-0 h-1 translate-y-[2px] transition-opacity duration-200 sm:translate-y-[4px]',
+                librarySearchProgress != null ? 'opacity-100' : 'opacity-0',
+              )}
+              value={librarySearchProgress ?? 0}
+              max={100}
+            />
+            <progress
+              aria-label={_('Library Sync Progress')}
+              aria-hidden={isSyncing ? 'false' : 'true'}
+              className={clsx(
+                'progress progress-success absolute bottom-0 left-0 right-0 h-1 translate-y-[2px] transition-opacity duration-200 sm:translate-y-[4px]',
+                isSyncing ? 'opacity-100' : 'opacity-0',
+              )}
+              value={syncProgress * 100}
+              max='100'
             />
           </div>
+          {currentGroupPath && (
+            <div
+              className={`transition-all duration-300 ease-in-out ${
+                currentGroupPath ? 'opacity-100' : 'max-h-0 opacity-0'
+              }`}
+            >
+              <div className='flex flex-wrap items-center gap-y-1 px-4 text-base'>
+                <button
+                  onClick={() => handleNavigateToPath(undefined)}
+                  className='hover:bg-base-300 text-base-content/85 rounded-sm px-2 py-1'
+                >
+                  {_('All')}
+                </button>
+                {getBreadcrumbs(currentGroupPath).map((crumb, index, array) => {
+                  const isLast = index === array.length - 1;
+                  return (
+                    <React.Fragment key={index}>
+                      <MdChevronRight
+                        size={iconSize}
+                        className='text-neutral-content rtl:-scale-x-100'
+                      />
+                      {isLast ? (
+                        <span className='truncate rounded-sm px-2 py-1'>{crumb.name}</span>
+                      ) : (
+                        <button
+                          onClick={() => handleNavigateToPath(crumb.path)}
+                          className='hover:bg-base-300 text-base-content/85 truncate rounded-sm px-2 py-1'
+                        >
+                          {crumb.name}
+                        </button>
+                      )}
+                    </React.Fragment>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+          {currentVirtualGroup && (
+            <div
+              style={{
+                paddingRight: `${shelfInset('right')}px`,
+                paddingLeft: `${shelfInset('left')}px`,
+              }}
+            >
+              <GroupHeader
+                groupBy={currentVirtualGroup.groupBy}
+                groupName={currentVirtualGroup.groupName}
+                localized={currentVirtualGroup.localized}
+                columnName={currentVirtualGroup.columnName}
+                books={currentVirtualGroup.books}
+                onOpenBook={openBook}
+                onRemoveCopies={removeLocalCopies}
+              />
+            </div>
+          )}
+          <BookshelvesDialog onShowCatalogs={handleShowOPDSDialog} />
+          {showBookshelf && (
+            <div aria-label={_('Your Bookshelf')} className='flex min-h-0 grow flex-col'>
+              <div
+                ref={containerRef}
+                className={clsx(
+                  'scroll-container drop-zone flex min-h-0 grow flex-col',
+                  isDragging && 'drag-over',
+                )}
+                style={{
+                  paddingRight: `${shelfInset('right')}px`,
+                  paddingLeft: `${shelfInset('left')}px`,
+                }}
+              >
+                <DropIndicator />
+                <Bookshelf
+                  onRendered={handleShelfRendered}
+                  libraryBooks={libraryBooks}
+                  isSelectMode={isSelectMode}
+                  isSelectAll={isSelectAll}
+                  isSelectNone={isSelectNone}
+                  onScrollerRef={setScroller}
+                  handleImportBooks={setImportMenuAnchor}
+                  onMergeBooks={handleMergeBooks}
+                  handleBookUpload={handleBookUpload}
+                  handleBookDownload={handleBookDownload}
+                  handleBookDelete={handleBookDelete('both')}
+                  handleBookPurge={handleBookDelete('purge')}
+                  handleBookDeleteLocalCopy={handleBookDelete('local')}
+                  handleSetSelectMode={handleSetSelectMode}
+                  handleShowDetailsBook={handleShowDetailsBook}
+                  handleLibraryNavigation={handleLibraryNavigation}
+                  booksTransferProgress={booksTransferProgress}
+                  handlePushLibrary={pushLibrary}
+                  onSearchContents={() => handleSearchTargetChange('text')}
+                  onSearchProgress={setLibrarySearchProgress}
+                  contentSearch={
+                    librarySearchTarget === 'text'
+                      ? { query: searchParams?.get('q') ?? '', config: librarySearchConfig }
+                      : null
+                  }
+                />
+              </div>
+            </div>
+          )}
         </div>
-      )}
+        {isDetailsPinned && (
+          <BookDetailSidebar
+            panelRef={setDetailsPanel}
+            style={{
+              // Full height beside the header: clear the status bar as the header does.
+              paddingTop: appService?.hasSafeAreaInset
+                ? `max(${insets.top}px, ${systemUIVisible ? statusBarHeight : 0}px)`
+                : 0,
+              paddingBottom: insets.bottom,
+              [detailsEdge === 'right' ? 'paddingRight' : 'paddingLeft']: insets[detailsEdge],
+            }}
+          />
+        )}
+      </div>
       {importMenuAnchor && (
         <ImportMenuPopup
           anchor={importMenuAnchor}
@@ -2175,27 +2429,24 @@ const LibraryPageContent = ({ searchParams }: { searchParams: ReadonlyURLSearchP
           onOpenFeeds={handleShowFeeds}
         />
       )}
+      <ComicFolder onImport={handleImportComicFolder} />
       <NowPlayingBar isSelectMode={isSelectMode} />
-      {showDetailsBook && (
-        <BookDetailModal
-          isOpen={!!showDetailsBook}
-          book={showDetailsBook}
-          onClose={() => setShowDetailsBook(null)}
-          handleBookUpload={handleBookUpload}
-          handleBookDownload={handleBookDownload}
-          handleBookDelete={handleBookDelete('both')}
-          // Readest storage only. A third-party provider mirrors the library, so
-          // removing just its cloud copy is not expressible: the next sync would
-          // upload the still-local book straight back (#5084).
-          handleBookDeleteCloudBackup={
-            isReadestCloudStorageActive(settings) ? handleBookDelete('cloud') : undefined
-          }
-          handleBookDeleteLocalCopy={handleBookDelete('local')}
-          handleBookPurge={handleBookDelete('purge')}
-          handleBookMetadataUpdate={handleUpdateMetadata}
-          handleBookOfflineDownload={isTauriAppPlatform() ? handleBookOfflineDownload : undefined}
-          offlinePremiumLabel={offlinePremiumLabel}
-          onMetadataValueClick={handleMetadataValueClick}
+      <BookDetails
+        book={showDetailsBook}
+        isPinned={isDetailsPinned}
+        panel={detailsPanel}
+        {...bookDetailProps}
+      />
+      {preview && (
+        <ComicPreview
+          book={preview}
+          onClose={(cfi) => {
+            setPreview(undefined);
+            if (cfi) {
+              setShowDetailsBook(null);
+              void openBook(preview, cfi);
+            }
+          }}
         />
       )}
       {isTransferQueueOpen && (
@@ -2284,6 +2535,12 @@ const LibraryPageContent = ({ searchParams }: { searchParams: ReadonlyURLSearchP
         isOpen={showImportNovel}
         onClose={() => setShowImportNovel(false)}
         onImport={handleImportNovelFile}
+        readPrevious={async (url, chapters, use) => {
+          const book = findNovel(useLibraryStore.getState().library, url);
+          if (!appService || !book) return;
+          const hash = book.hash;
+          return withNovelPrefix(appService, book, url, chapters, (prefix) => use(prefix, hash));
+        }}
       />
       <ImportPastedTextDialog
         isOpen={showImportPastedText}
@@ -2298,7 +2555,11 @@ const LibraryPageContent = ({ searchParams }: { searchParams: ReadonlyURLSearchP
 
 const LibraryPage = () => {
   return (
-    <Suspense fallback={<div className='full-height bg-base-200' />}>
+    <Suspense
+      fallback={
+        <div className='full-height bg-base-200 eink:bg-base-100 launching:bg-transparent' />
+      }
+    >
       <LibraryPageWithSearchParams />
     </Suspense>
   );

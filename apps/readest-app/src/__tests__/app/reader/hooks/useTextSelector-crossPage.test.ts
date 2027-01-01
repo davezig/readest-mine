@@ -354,9 +354,8 @@ describe('Android: app handles for fixed-layout pages in scroll mode', () => {
     nativeSelect(pageA, 0, 5);
     result.current.handleSelectionchange(pageA.doc, 1);
     await flush();
-    expect(setSelection).toHaveBeenLastCalledWith(
-      expect.objectContaining({ text: 'first', handlesSuppressed: false }),
-    );
+    expect(setSelection).not.toHaveBeenCalled();
+    result.current.handleTouchEnd();
     await result.current.handlePointerUp(pageA.doc, 1);
     await flush();
     expect(setSelection).toHaveBeenLastCalledWith(
@@ -365,17 +364,19 @@ describe('Android: app handles for fixed-layout pages in scroll mode', () => {
     expect(pageA.doc.getSelection()!.toString()).toBe('first');
   });
 
-  test('paginated fixed-layout keeps the native handles', async () => {
+  // As in every other book on Android (#9768).
+  test('paginated fixed-layout gets the app handles too', async () => {
     h.viewSettings = { scrolled: false };
     const { result, setSelection } = setup();
     result.current.handleTouchStart();
     nativeSelect(pageA, 0, 5);
     result.current.handleSelectionchange(pageA.doc, 1);
     await flush();
+    result.current.handleTouchEnd();
     await result.current.handlePointerUp(pageA.doc, 1);
     await flush();
-    expect(setSelection).not.toHaveBeenCalledWith(
-      expect.objectContaining({ handlesSuppressed: true }),
+    expect(setSelection).toHaveBeenLastCalledWith(
+      expect.objectContaining({ text: 'first', handlesSuppressed: true }),
     );
   });
 });

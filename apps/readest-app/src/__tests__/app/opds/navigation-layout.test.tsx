@@ -1,12 +1,14 @@
 // @vitest-environment happy-dom
-import { cleanup, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { Navigation } from '@/app/opds/components/Navigation';
 
+const mocks = vi.hoisted(() => ({ query: '' }));
+
 vi.mock('next/navigation', () => ({
   useRouter: () => ({ push: vi.fn(), replace: vi.fn(), back: vi.fn() }),
-  useSearchParams: () => new URLSearchParams(),
+  useSearchParams: () => new URLSearchParams(mocks.query),
 }));
 
 vi.mock('@/context/EnvContext', () => ({
@@ -58,5 +60,60 @@ describe('OPDS Navigation header layout', () => {
 
     expect(leading.className).toMatch(/\bflex\b/);
     expect(leading.className).toMatch(/\bitems-center\b/);
+  });
+});
+
+describe('OPDS Navigation search field', () => {
+  // On a phone the focus brings up the keyboard, over the book that was tapped.
+  it.each([
+    ['takes the focus in a catalog', '', true],
+    ['leaves it on a page opened from the bookshelf (#8688)', 'from=bookshelf&entry=1', false],
+  ])('%s', (_name, query, focused) => {
+    mocks.query = query;
+    render(
+      <Navigation
+        onGoStart={vi.fn()}
+        onSearch={vi.fn()}
+        canGoBack={false}
+        canGoForward={false}
+        hasSearch={true}
+      />,
+    );
+    mocks.query = '';
+    const input = screen.getByPlaceholderText('Search in OPDS Catalog...');
+    expect(document.activeElement === input).toBe(focused);
+  });
+});
+
+describe('OPDS Navigation layout switch (#8127)', () => {
+  const renderHeader = (listView?: boolean, onToggleListView = vi.fn()) =>
+    render(
+      <Navigation
+        onGoStart={vi.fn()}
+        onSearch={vi.fn()}
+        canGoBack={false}
+        canGoForward={false}
+        hasSearch={false}
+        listView={listView}
+        onToggleListView={onToggleListView}
+      />,
+    );
+
+  it('offers the layout the feed is not using', () => {
+    const onToggleListView = vi.fn();
+    renderHeader(false, onToggleListView);
+    fireEvent.click(screen.getByRole('button', { name: 'List' }));
+    expect(onToggleListView).toHaveBeenCalledTimes(1);
+    cleanup();
+
+    renderHeader(true);
+    expect(screen.getByRole('button', { name: 'Grid' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'List' })).toBeNull();
+  });
+
+  it('has no layout switch away from a feed', () => {
+    renderHeader(undefined);
+    expect(screen.queryByRole('button', { name: 'List' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Grid' })).toBeNull();
   });
 });

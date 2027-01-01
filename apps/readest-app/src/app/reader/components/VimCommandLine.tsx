@@ -103,7 +103,7 @@ const VimCommandLine: React.FC<VimCommandLineProps> = ({ bookKey, gridInsets }) 
             code === 'INVALID_REGEX'
               ? _('Invalid regular expression')
               : code === 'NEARBY_NEEDS_TWO_WORDS'
-                ? _('Enter at least two words')
+                ? _('Enter at least two different words')
                 : _('Search failed');
           useVimFindStore.setState({ searching: false, error: message });
           return;
@@ -135,7 +135,7 @@ const VimCommandLine: React.FC<VimCommandLineProps> = ({ bookKey, gridInsets }) 
 
   return (
     <div
-      className='vim-command-line eink-bordered border-base-300 bg-base-100 text-base-content absolute z-30 flex h-8 items-center gap-1 border-t px-3 font-mono text-sm'
+      className='vim-command-line clear-navigation-buttons eink-bordered border-base-300 bg-base-100 text-base-content absolute z-30 in-data-under-toolbar:z-0 flex h-8 items-center gap-1 border-t px-3 font-mono text-sm'
       style={{
         left: gridInsets.left,
         right: gridInsets.right,

@@ -7,7 +7,7 @@
 //
 // Invariants every provider must uphold:
 // - The playback RATE is never sent to the provider. Rate is a playout
-//   concern (WSOLA on the web path, AVPlayer timeDomain on iOS), which keeps
+//   concern (Sonic time-stretch on the web path, AVPlayer timeDomain on iOS), which keeps
 //   synthesized audio rate-independent and therefore cacheable.
 // - `boundaries` use the Edge wire shape (100ns ticks from stream start,
 //   verbatim text spans); providers convert at their edge. Absent boundaries
@@ -87,6 +87,9 @@ export interface SpeechProvider {
   // Engine-specific default-voice policy for a language's candidate list
   // (already filtered and sorted); return undefined to accept the first.
   pickDefaultVoice?(voices: TTSVoice[]): string | undefined;
+  // The voice that takes over from one the provider no longer offers, so a
+  // choice saved under the old id follows it. Undefined when there is none.
+  replacementVoiceId?(voiceId: string): string | undefined;
   // The order the picker lists a language's voices in. Absent: the reader's
   // locale first, then by name.
   compareVoices?(a: TTSVoice, b: TTSVoice): number;
@@ -119,6 +122,9 @@ export interface SpeechProvider {
     signal: AbortSignal,
     options?: PrefetchOptions,
   ): void;
+  // This request, made in the background, is now listened to: a provider that
+  // makes requests wait takes it first.
+  expedite?(req: SpeechSynthesisRequest): void;
   // The cache already has this sentence (e.g. a synced pack arrived): a
   // prefetching provider settles it and stops synthesizing it.
   fulfill?(req: SpeechSynthesisRequest, result: SpeechSynthesisResult): void;

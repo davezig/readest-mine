@@ -96,20 +96,33 @@ describe('getFlowConnectors', () => {
         'grimmory',
       ),
     ).toBeUndefined();
+    const oidc = { ...grimmory, password: '', oidc: { serverUrl: 'https://g', username: 'a' } };
+    expect(byId(context({ settings: settings({ grimmory: oidc }) }), 'grimmory')).toMatchObject({
+      sources: ['progress', 'notes'],
+    });
   });
 
   it('shows exporters only as sinks', () => {
     const ctx = context({
       settings: settings({
         readwise: { enabled: true, accessToken: 't' },
-        hardcover: { enabled: true, accessToken: 't' },
         notion: { enabled: true, accessToken: 't', databaseId: 'd' },
       }),
     });
 
     expect(byId(ctx, 'readwise')).toMatchObject({ sources: [], sinks: ['notes'] });
-    expect(byId(ctx, 'hardcover')).toMatchObject({ sources: [], sinks: ['progress', 'notes'] });
     expect(byId(ctx, 'notion')).toMatchObject({ sources: [], sinks: ['notes'] });
+  });
+
+  it('shows progress coming in from Hardcover, which a manual pull brings (#8725)', () => {
+    const ctx = context({
+      settings: settings({ hardcover: { enabled: true, accessToken: 't' } }),
+    });
+
+    expect(byId(ctx, 'hardcover')).toMatchObject({
+      sources: ['progress'],
+      sinks: ['progress', 'notes'],
+    });
   });
 
   it('shows Obsidian as a place notes go, once it has a folder', () => {
@@ -161,6 +174,42 @@ describe('getFlowConnectors', () => {
     expect(readFlowState().checks.gdrive).toMatchObject({ ok: false, message: 'Sign-in expired' });
   });
 
+  it('keeps showing web Dropbox when its token is gone, as needing attention', async () => {
+    h.web = true;
+    const ctx = context({
+      plan: 'plus',
+      settings: settings({ dropbox: { enabled: true } }),
+    });
+
+    const dropbox = byId(ctx, 'dropbox');
+    expect(dropbox).toBeDefined();
+    await runConnectionCheck(dropbox!);
+    h.web = false;
+
+    expect(readFlowState().checks.dropbox).toMatchObject({
+      ok: false,
+      message: 'Sign-in expired',
+    });
+  });
+
+  it('keeps showing web OneDrive when its token is gone, as needing attention', async () => {
+    h.web = true;
+    const ctx = context({
+      plan: 'plus',
+      settings: settings({ onedrive: { enabled: true } }),
+    });
+
+    const onedrive = byId(ctx, 'onedrive');
+    expect(onedrive).toBeDefined();
+    await runConnectionCheck(onedrive!);
+    h.web = false;
+
+    expect(readFlowState().checks.onedrive).toMatchObject({
+      ok: false,
+      message: 'Sign-in expired',
+    });
+  });
+
   it('fails the BookOrbit check without the plugin API only when notes need it', async () => {
     vi.spyOn(BookOrbitClient.prototype, 'connect').mockResolvedValue({
       success: true,
@@ -193,11 +242,33 @@ describe('getFlowConnectors', () => {
   it('drops the data kinds BookOrbit is told not to sync', () => {
     const ctx = context({
       settings: settings({
-        bookorbit: { enabled: true, syncProgress: false, syncNotes: true, strategy: 'silent' },
+        bookorbit: {
+          enabled: true,
+          userkey: 'k',
+          syncProgress: false,
+          syncNotes: true,
+          strategy: 'silent',
+        },
       }),
     });
 
     expect(byId(ctx, 'bookorbit')).toMatchObject({ sources: ['notes'], sinks: ['notes'] });
+  });
+
+  it('leaves BookOrbit out with an API key alone, which carries no progress or notes', () => {
+    const ctx = context({
+      settings: settings({
+        bookorbit: {
+          enabled: true,
+          apiKey: 'bok_key',
+          syncProgress: true,
+          syncNotes: true,
+          strategy: 'silent',
+        },
+      }),
+    });
+
+    expect(byId(ctx, 'bookorbit')).toBeUndefined();
   });
 
   it('shows what a file backend is set to carry', () => {

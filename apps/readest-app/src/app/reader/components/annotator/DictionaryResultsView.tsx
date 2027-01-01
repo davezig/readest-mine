@@ -1,35 +1,46 @@
 'use client';
 
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   MdArrowBack,
+  MdChevronLeft,
   MdChevronRight,
+  MdClose,
   MdOutlinePushPin,
   MdSettings,
   MdVolumeUp,
 } from 'react-icons/md';
+import { LuLink, LuSearch } from 'react-icons/lu';
 import clsx from 'clsx';
 import dynamic from 'next/dynamic';
-import { openUrl } from '@tauri-apps/plugin-opener';
 
 import { useTranslation } from '@/hooks/useTranslation';
 import { useEnv } from '@/context/EnvContext';
 import { useThemeStore } from '@/store/themeStore';
+import { debounce } from '@/utils/debounce';
 import { convertBlobUrlToDataUrl } from '@/libs/document';
 import ModalPortal from '@/components/ModalPortal';
+import SearchInput from '@/components/SearchInput';
 import ImageViewer from '@/app/reader/components/ImageViewer';
 import { useCustomDictionaryStore } from '@/store/customDictionaryStore';
 import { getEnabledProviders } from '@/services/dictionaries/registry';
 import {
+  chooseContextService,
   contextProvider,
-  getContextTranslator,
+  getAIService,
+  getAIServices,
 } from '@/services/dictionaries/providers/contextProvider';
 import { xrayProvider } from '@/services/dictionaries/providers/xrayProvider';
 import { useXRayStore } from '@/services/xray/xrayService';
-import { getLLMTranslators } from '@/store/customTranslatorStore';
 import Select from '@/components/Select';
+import { closestWords } from '@/services/dictionaries/closestWords';
+import { cmpAsciiCI } from '@/services/dictionaries/findMatches';
 import { buildLookupCandidates } from '@/services/dictionaries/lookupCandidates';
 import { isTauriAppPlatform } from '@/services/environment';
+import { openReadingLink } from '@/utils/open';
+import { getOSPlatform } from '@/utils/misc';
+import { getDirFromUILanguage } from '@/utils/rtl';
+import { hasVisibleFocus } from '@/utils/tabFocus';
 import { cancelWordPronounce, pronounceWord, warmWordAudio } from '@/services/tts/wordPronouncer';
 import {
   getBuiltinWebSearch,
@@ -43,8 +54,13 @@ import type {
 } from '@/services/dictionaries/types';
 import { BUILTIN_PROVIDER_IDS } from '@/services/dictionaries/types';
 import type { Insets } from '@/types/misc';
-import type { VocabularyOccurrence, VocabularyState } from '@/services/vocabulary/types';
-import { entryId, normalizeWordKey } from '@/services/vocabulary/entry';
+import type {
+  VocabularyEntry,
+  VocabularyOccurrence,
+  VocabularyState,
+} from '@/services/vocabulary/types';
+import { EDGE_PUNCT, entryId, normalizeWordKey } from '@/services/vocabulary/entry';
+import { groupMembers, groupParent, isBaseForm, relatedWord } from '@/services/vocabulary/groups';
 import { useVocabularyStore } from '@/store/vocabularyStore';
 
 const XRayStatus = dynamic(() => import('./XRayStatus'), { ssr: false });
@@ -64,6 +80,40 @@ const fullResolutionSrc = (image: HTMLImageElement | null) => {
   const twins = wrapper ? [...wrapper.querySelectorAll('img')] : [];
   const largest = twins.reduce((a, b) => (b.naturalWidth > a.naturalWidth ? b : a), image);
   return largest.getAttribute('src');
+};
+
+/**
+ * Whether a tap on `target` opened a popup of the dictionary's own: something
+ * its stylesheet shows only while a word is hovered or focused, as in
+ * `.word:hover .popup { display: block }` or `.word:hover::after { content: … }`.
+ */
+const opensPopup = (target: Element) => {
+  const root = target.getRootNode();
+  if (!(root instanceof ShadowRoot)) return false;
+  const isOpenedBy = (rule: CSSRule): boolean => {
+    if (rule instanceof CSSMediaRule && !matchMedia(rule.media.mediaText).matches) return false;
+    if (!(rule instanceof CSSStyleRule))
+      return rule instanceof CSSGroupingRule && Array.from(rule.cssRules).some(isOpenedBy);
+    const { display, visibility, opacity, content } = rule.style;
+    if (!display && !visibility && !opacity && !content) return false;
+    const shown = rule.selectorText;
+    const atRest = shown.replace(
+      /:(?:hover|focus|focus-within)(?![\w-])(?=[^\s>+~,]*(?:\s*[\s>+~]|::))/g,
+      ':not(*)',
+    );
+    if (atRest === shown) return false;
+    // ::before and ::after can't be queried, so look for the element they are in.
+    const toElement = (selector: string) => selector.replace(/::(?:before|after)/g, ':is(*)');
+    try {
+      return Array.from(root.querySelectorAll(toElement(shown))).some(
+        (el) => !el.matches(toElement(atRest)) && el.getClientRects().length > 0,
+      );
+    } catch {
+      // Some selectors work only in a stylesheet, such as one with a namespace.
+      return false;
+    }
+  };
+  return Array.from(root.styleSheets).some((sheet) => Array.from(sheet.cssRules).some(isOpenedBy));
 };
 
 interface CardState {
@@ -116,7 +166,19 @@ export interface DictionaryResultsState {
   currentWord: string;
   canGoBack: boolean;
   goBack: () => void;
+  /** The search field is open in place of the title (#9701). */
+  isSearching: boolean;
+  /** Open the search field; unset where the X-Ray alone is asked. */
+  startSearch?: () => void;
+  /** Look another word up; Back returns from it. */
+  search: (word: string) => void;
   visibleDefinitionProviders: DictionaryProvider[];
+  /** Look up the entry before (-1) or after (1) this one in a dictionary's index. */
+  stepEntry: (provider: DictionaryProvider, step: -1 | 1) => Promise<void>;
+  /** The dictionaries that didn't have the word, while none is visible. */
+  missedProviders: DictionaryProvider[];
+  /** The closest headwords to a word that no imported dictionary has (#9701). */
+  similarWords: string[];
   webSearchProviders: DictionaryProvider[];
   /** Whether the web-search section renders above the dictionaries one (#5083). */
   webSearchFirst: boolean;
@@ -167,8 +229,7 @@ export function useDictionaryResults({
   xrayOnly,
 }: UseDictionaryResultsArgs): DictionaryResultsState {
   const { appService, envConfig } = useEnv();
-  const { dictionaries, settings, setContextTranslatorId, saveCustomDictionaries } =
-    useCustomDictionaryStore();
+  const { dictionaries, settings, saveCustomDictionaries } = useCustomDictionaryStore();
   const isDarkMode = useThemeStore((s) => s.isDarkMode);
   const themeCode = useThemeStore((s) => s.themeCode);
   // Speak the entry as soon as it renders, for dictionaries that carry their
@@ -204,8 +265,11 @@ export function useDictionaryResults({
   // the visible one so the sections don't reshuffle as lookups settle.
   const webSearchFirst = providers[0]?.kind === 'web';
 
+  const [isSearching, setIsSearching] = useState(false);
   const [historyStack, setHistoryStack] = useState<string[]>([word.trim()]);
   const currentWord = historyStack[historyStack.length - 1] ?? word.trim();
+  // Some books have invisible soft hyphens inside most words; no dictionary does.
+  const lookupWord = currentWord.replace(/\u00AD/g, '');
   // Compared by value: the reader republishes the same selection as a new
   // object (e.g. after shedding native handles), which must not restart the
   // lookups and re-send a paid AI request.
@@ -219,8 +283,9 @@ export function useDictionaryResults({
   // Automatic capture: the word selected in the book, with its sentence.
   // Words reached through in-entry links have no sentence and aren't saved.
   // With saving off, a word marked Learning or Mastered still keeps the
-  // sentences it is looked up in (#7691).
-  const saveLookups = settings.saveLookupsToVocabulary !== false;
+  // sentences it is looked up in (#7691). A name looked up in the X-Ray is
+  // saved only once marked, as with saving off (#8257).
+  const saveLookups = settings.saveLookupsToVocabulary !== false && !xrayOnly;
   useEffect(() => {
     // No sentence means a re-lookup (from the vocabulary window): chips only.
     if (!capture?.occurrence) return;
@@ -247,6 +312,7 @@ export function useDictionaryResults({
   // trailing whitespace, so trim before seeding.
   useEffect(() => {
     setHistoryStack([word.trim()]);
+    setIsSearching(false);
   }, [word]);
 
   const [cards, setCards] = useState<Record<string, CardState>>({});
@@ -265,7 +331,11 @@ export function useDictionaryResults({
     [],
   );
 
+  // A word typed in the search field, reached through a link in an entry or
+  // chosen from the similar ones: Back returns from it, and it goes without the
+  // passage and isn't saved.
   const pushWord = useCallback((next: string) => {
+    setIsSearching(false);
     const trimmed = next.trim();
     if (!trimmed) return;
     setHistoryStack((prev) => {
@@ -273,10 +343,12 @@ export function useDictionaryResults({
       return [...prev, trimmed];
     });
   }, []);
+  const startSearch = useCallback(() => setIsSearching(true), []);
 
   const goBack = useCallback(() => {
-    setHistoryStack((prev) => (prev.length > 1 ? prev.slice(0, -1) : prev));
-  }, []);
+    if (isSearching) setIsSearching(false);
+    else setHistoryStack((prev) => (prev.length > 1 ? prev.slice(0, -1) : prev));
+  }, [isSearching]);
 
   // Pronounce the current headword (#4876). `isSpeaking` covers both the
   // Edge fetch and playback so the header button can show one active state.
@@ -290,10 +362,10 @@ export function useDictionaryResults({
     // synth/play happens after a network await, outside the gesture window.
     warmWordAudio();
     setIsSpeaking(true);
-    void pronounceWord(currentWord, langCode, { appService }, (status) => {
+    void pronounceWord(lookupWord, langCode, { appService }, (status) => {
       if (status !== 'playing') setIsSpeaking(false);
     });
-  }, [currentWord, langCode, appService]);
+  }, [lookupWord, langCode, appService]);
 
   // Stop any in-flight pronunciation when the word changes (in-content
   // navigation / reopen) or the popup unmounts.
@@ -389,15 +461,13 @@ export function useDictionaryResults({
       return;
     }
 
-    // External links: on Tauri we route http(s) anchors through `openUrl`
+    // External links: on Tauri we route http(s) anchors through the opener
     // because target="_blank" doesn't work; on web the anchor handles it.
     if (!isTauri || !anchor) return;
     const rawHref = anchor.getAttribute('href');
     if (!rawHref || !/^https?:\/\//i.test(rawHref)) return;
     e.preventDefault();
-    void openUrl(rawHref).catch((err) => {
-      console.warn('Failed to open external URL', rawHref, err);
-    });
+    openReadingLink(rawHref);
   }, []);
 
   // One in-flight lookup per provider; a new lookup for a provider aborts its
@@ -420,7 +490,7 @@ export function useDictionaryResults({
             // Try case/Unicode variants, lemmas, then accent-folded
             // fallbacks across providers, keeping the first hit.
             outcome = { ok: false, reason: 'empty' };
-            for (const candidate of buildLookupCandidates(currentWord, langCode)) {
+            for (const candidate of buildLookupCandidates(lookupWord, langCode)) {
               container.replaceChildren();
               outcome = await provider.lookup(candidate, {
                 lang: langCode,
@@ -477,7 +547,7 @@ export function useDictionaryResults({
     },
     [
       loadKey,
-      currentWord,
+      lookupWord,
       langCode,
       pushWord,
       isDarkMode,
@@ -516,7 +586,7 @@ export function useDictionaryResults({
   // Switching the AI translator re-asks the context dictionary card only.
   const setContextTranslator = useCallback(
     (id: string) => {
-      setContextTranslatorId(id);
+      chooseContextService(id);
       void saveCustomDictionaries(envConfig);
       const provider = definitionProviders.find((p) => p.id === BUILTIN_PROVIDER_IDS.context);
       if (!provider) return;
@@ -540,18 +610,66 @@ export function useDictionaryResults({
     return card.loadKey !== loadKey || card.state === 'loading' || card.state === 'loaded';
   });
 
+  const missedProviders = visibleDefinitionProviders.length > 0 ? [] : definitionProviders;
+
+  const [similarWords, setSimilarWords] = useState<string[]>([]);
+  // They come from the imported dictionaries, so a miss in those is enough: the
+  // built-in ones have nearly every word.
+  const importedMissed = visibleDefinitionProviders.every((p) => p.id.startsWith('builtin:'));
+  useEffect(() => {
+    setSimilarWords([]);
+    // The punctuation of a selection would lead to another part of the index.
+    const wanted = lookupWord.replace(EDGE_PUNCT, '');
+    if (!importedMissed || !wanted) return;
+    let stale = false;
+    const searched = definitionProviders.filter((p) => cards[p.id]?.state === 'empty');
+    void Promise.allSettled(searched.map((p) => p.headwordsNear?.(wanted))).then((results) => {
+      if (stale) return;
+      const near = results.flatMap((r) => (r.status === 'fulfilled' ? (r.value ?? []) : []));
+      setSimilarWords(closestWords(wanted, near));
+    });
+    return () => {
+      stale = true;
+    };
+    // The cards of the imported ones have settled by then, so `cards` needs no watching.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [importedMissed, definitionProviders, lookupWord]);
+
+  const latestWord = useRef(lookupWord);
+  useEffect(() => {
+    latestWord.current = lookupWord;
+  }, [lookupWord]);
+  const stepEntry = async (provider: DictionaryProvider, step: -1 | 1) => {
+    const outcome = cards[provider.id]?.outcome;
+    // MDict shows the spellings of a word apart, the others show them together.
+    const isSameEntry = (a: string, b: string) =>
+      a === b || (provider.kind !== 'mdict' && cmpAsciiCI(a, b) === 0);
+    // The word goes first: it can be a form that leads to another entry, and
+    // starting from that entry again would never get past the form.
+    for (const from of [lookupWord, outcome?.ok ? outcome.headword : undefined]) {
+      if (!from) continue;
+      const near = (await provider.headwordsNear?.(from)) ?? [];
+      if (!near.includes(from)) continue;
+      let i = step < 0 ? near.indexOf(from) : near.lastIndexOf(from);
+      while (near[i] !== undefined && isSameEntry(near[i]!, from)) i += step;
+      // The reader may have gone to another word meanwhile.
+      if (near[i] && latestWord.current === lookupWord) pushWord(near[i]!);
+      return;
+    }
+  };
+
   const resolveWebSearchUrl = useCallback(
     (id: string): string | undefined => {
       if (id.startsWith('web:builtin:')) {
         const tpl = getBuiltinWebSearch(id);
-        return tpl ? substituteUrlTemplate(tpl.urlTemplate, currentWord) : undefined;
+        return tpl ? substituteUrlTemplate(tpl.urlTemplate, lookupWord) : undefined;
       }
       const list: WebSearchEntry[] = settings.webSearches ?? [];
       const tpl = list.find((t) => t.id === id);
       if (!tpl || tpl.deletedAt) return undefined;
-      return substituteUrlTemplate(tpl.urlTemplate, currentWord);
+      return substituteUrlTemplate(tpl.urlTemplate, lookupWord);
     },
-    [currentWord, settings.webSearches],
+    [lookupWord, settings.webSearches],
   );
 
   const onWebSearchClickTauri = useCallback(
@@ -560,9 +678,7 @@ export function useDictionaryResults({
       e.preventDefault();
       const url = resolveWebSearchUrl(id);
       if (!url) return;
-      void openUrl(url).catch((err) => {
-        console.warn('Failed to open external URL', url, err);
-      });
+      openReadingLink(url);
     },
     [resolveWebSearchUrl],
   );
@@ -574,7 +690,13 @@ export function useDictionaryResults({
     currentWord,
     canGoBack,
     goBack,
+    isSearching,
+    startSearch: xrayOnly ? undefined : startSearch,
+    search: pushWord,
+    stepEntry,
     visibleDefinitionProviders,
+    missedProviders,
+    similarWords,
     webSearchProviders,
     webSearchFirst,
     cards,
@@ -602,6 +724,11 @@ interface DictionaryResultsHeaderProps {
   currentWord: string;
   canGoBack: boolean;
   goBack: () => void;
+  /** Shows the search field for `onSearch` in place of the title. */
+  isSearching?: boolean;
+  /** Opens the search field; omit to hide its button. */
+  onStartSearch?: () => void;
+  onSearch?: (word: string) => void;
   onManage?: () => void;
   /** Move the lookup into the Notebook's Dictionary tab (#7730); omit to hide the pin. */
   onPin?: () => void;
@@ -614,6 +741,8 @@ interface DictionaryResultsHeaderProps {
   manualVocabularyOccurrence?: VocabularyOccurrence;
   /** Pointer handlers that make the title row a handle for moving the popup (#7713). */
   dragHandleProps?: React.HTMLAttributes<HTMLDivElement>;
+  /** Direction of where it sits: the Notebook panel's when docked, else the UI's. */
+  dir?: 'ltr' | 'rtl';
 }
 
 export const VocabularyChips: React.FC<{
@@ -663,9 +792,14 @@ export const VocabularyChips: React.FC<{
   );
 };
 
+const fieldButtonClassName =
+  'eink-bordered touch-target not-eink:bg-base-content/10 not-eink:hover:bg-base-content/15 flex h-8 max-w-[60%] shrink-0 items-center gap-1.5 rounded-md px-2.5 text-xs font-semibold';
+
 /**
  * The Word Lens hint for a Learning word, typed while its definition is in
  * view (#7325). Saves on Enter, on blur, and when the popup closes mid-edit.
+ * When another form of the word is saved, the field shows that form's hint and
+ * a button to share it as a group (#8089).
  */
 const LearningHintField: React.FC<{ word: string; lang: string }> = ({ word, lang }) => {
   const _ = useTranslation();
@@ -674,7 +808,16 @@ const LearningHintField: React.FC<{ word: string; lang: string }> = ({ word, lan
     const e = s.entries[id];
     return !!e && !e.deletedAt && e.state === 'learning';
   });
-  const savedHint = useVocabularyStore((s) => s.entries[id]?.hint ?? '');
+  const entries = useVocabularyStore((s) => s.entries);
+  const parent = entries[id] && groupParent(entries, entries[id]);
+  const [others, related] = useMemo(() => {
+    const entry = entries[id];
+    if (!learning || !entry) return [[]];
+    const others = groupMembers(entries, entry).filter((e) => e.id !== id);
+    const match = others.length ? undefined : relatedWord(entries, entry);
+    return [others, match && groupParent(entries, match)];
+  }, [entries, id, learning]);
+  const savedHint = parent?.hint ?? '';
   const [value, setValue] = useState(savedHint);
   // What the reader typed and hasn't saved yet; null until they type, so a
   // hint synced in meanwhile isn't overwritten by the stale field.
@@ -688,32 +831,117 @@ const LearningHintField: React.FC<{ word: string; lang: string }> = ({ word, lan
     const typed = editRef.current;
     editRef.current = null;
     const store = useVocabularyStore.getState();
-    if (typed !== null && typed.trim() !== (store.entries[id]?.hint ?? '')) {
-      store.setHint(id, typed);
-    }
+    const entry = store.entries[id];
+    const target = entry && groupParent(store.entries, entry);
+    if (typed === null || !target) return;
+    // The first hint of a group is typed in any of its words. One it already
+    // has stays, also when a sync grouped the word while the reader typed.
+    if (target.id !== id && target.hint) return;
+    if (typed.trim() !== (target.hint ?? '')) store.setHint(target.id, typed);
   }, [id]);
   useEffect(() => (learning ? save : undefined), [learning, save]);
 
   if (!learning) return null;
+
+  const child = parent && parent.id !== id;
+  const own = value.trim();
+  // Only a hint both words can share: joining never replaces the reader's own.
+  const offer = related && (!own || !related.hint || own === related.hint) ? related : undefined;
+  const join = (group: VocabularyEntry) => {
+    // A tap can leave the field focused, with what was typed not saved yet.
+    save();
+    const store = useVocabularyStore.getState();
+    store.groupWith(id, group.id);
+    if (isBaseForm(store.entries[id]!, group)) store.promote(id);
+  };
+  // The word to name on the tag; a parent of several shows their number.
+  const partner = child ? parent : others.length === 1 ? others[0] : undefined;
+  const readOnly = child && !!savedHint;
   return (
-    <div className='px-4 pb-1'>
-      <input
-        aria-label={_('Hint')}
-        value={value}
-        maxLength={80}
-        onChange={(e) => {
-          setValue(e.target.value);
-          editRef.current = e.target.value;
-        }}
-        onBlur={save}
-        onKeyDown={(e) => {
-          // keyCode 229: WebKit's Enter that confirms an IME composition.
-          if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) save();
-        }}
-        placeholder={_('Short hint shown above the word')}
-        className='eink-bordered input input-sm border-base-content/20 w-full'
-      />
+    <div className='px-4 pt-1 pb-2'>
+      <div
+        className={clsx(
+          'eink-bordered flex h-10 items-center gap-2 rounded-lg border ps-3 pe-1',
+          'has-[input:focus-visible]:ring-2 has-[input:focus-visible]:ring-base-content/15',
+          readOnly
+            ? 'not-eink:bg-base-content/5 border-transparent'
+            : 'bg-base-100 border-base-content/20',
+        )}
+      >
+        <input
+          aria-label={_('Hint')}
+          value={readOnly ? savedHint : value}
+          maxLength={80}
+          readOnly={readOnly}
+          onChange={(e) => {
+            setValue(e.target.value);
+            editRef.current = e.target.value;
+          }}
+          onBlur={save}
+          onKeyDown={(e) => {
+            // keyCode 229: WebKit's Enter that confirms an IME composition.
+            if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) save();
+          }}
+          placeholder={offer?.hint || _('Short hint shown above the word')}
+          className='min-w-0 flex-1 bg-transparent text-sm text-ellipsis focus:outline-hidden'
+        />
+        {offer && (
+          <button type='button' onClick={() => join(offer)} className={fieldButtonClassName}>
+            <span className='truncate'>{_('Group with {{word}}', { word: offer.word })}</span>
+          </button>
+        )}
+        {partner && (
+          <button
+            type='button'
+            aria-label={`${partner.word}: ${_('Ungroup')}`}
+            title={_('Ungroup')}
+            onClick={() => useVocabularyStore.getState().ungroup(id)}
+            className={fieldButtonClassName}
+          >
+            <LuLink aria-hidden='true' className='size-3.5 shrink-0' />
+            <bdi className='truncate'>{partner.word}</bdi>
+            <MdClose aria-hidden='true' className='size-3.5 shrink-0' />
+          </button>
+        )}
+        {others.length > 1 && !child && (
+          <span className='not-eink:opacity-60 shrink-0 pe-2 text-xs'>
+            {_('Variants: {{number}}', { number: others.length })}
+          </span>
+        )}
+      </div>
     </div>
+  );
+};
+
+/** Looks up a word without selecting it in the book (#9701). */
+export const DictionarySearchField: React.FC<{
+  /** What to start from, selected so that typing replaces it. */
+  word?: string;
+  autoFocus?: boolean;
+  onSearch: (word: string) => void;
+}> = ({ word = '', autoFocus, onSearch }) => {
+  const _ = useTranslation();
+  const [query, setQuery] = useState(word);
+  return (
+    <form
+      className='w-full'
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (query.trim()) onSearch(query);
+      }}
+    >
+      <SearchInput
+        className='input input-sm eink-bordered border-base-content/20 flex h-7 w-full items-center gap-2'
+        icon={<LuSearch aria-hidden='true' className='size-4 shrink-0' />}
+        value={query}
+        onChange={setQuery}
+        onFocus={(e) => e.target.select()}
+        autoFocus={autoFocus}
+        enterKeyHint='search'
+        placeholder={_('Search')}
+        aria-label={_('Search')}
+      />
+    </form>
   );
 };
 
@@ -722,6 +950,9 @@ export const DictionaryResultsHeader: React.FC<DictionaryResultsHeaderProps> = (
   currentWord,
   canGoBack,
   goBack,
+  isSearching,
+  onStartSearch,
+  onSearch,
   onManage,
   onPin,
   onSpeak,
@@ -729,8 +960,20 @@ export const DictionaryResultsHeader: React.FC<DictionaryResultsHeaderProps> = (
   vocabularyLang,
   manualVocabularyOccurrence,
   dragHandleProps,
+  dir,
 }) => {
   const _ = useTranslation();
+  const searchButtonRef = useRef<HTMLButtonElement>(null);
+  const openedFromKeyboard = useRef(false);
+  // The field takes the focus with it when it closes. It goes back to the button,
+  // unless a click opened the field: Space turns the page again then.
+  useEffect(() => {
+    if (isSearching || !openedFromKeyboard.current) return;
+    openedFromKeyboard.current = false;
+    if (document.activeElement === document.body) searchButtonRef.current?.focus();
+  }, [isSearching]);
+  // `rtl:` would also match under `<html dir=rtl>` or an RTL book's panel.
+  const mirror = (dir ?? getDirFromUILanguage()) === 'rtl';
   const slotClassName = 'flex h-8 w-8 items-center justify-center';
   const iconButtonClassName =
     'btn btn-ghost btn-square btn-xs text-base-content/60 hover:text-base-content not-eink:hover:bg-base-200/60';
@@ -746,39 +989,60 @@ export const DictionaryResultsHeader: React.FC<DictionaryResultsHeaderProps> = (
         {/* As wide as the end side, so the word stays centered. */}
         <div className={clsx('flex', onPin ? 'w-16' : 'w-8')}>
           <div className={slotClassName}>
-            {canGoBack ? (
+            {canGoBack || isSearching ? (
               <button
                 type='button'
                 aria-label={_('Back')}
                 onClick={goBack}
                 className='btn btn-ghost btn-circle h-8 min-h-8 w-8'
               >
-                <MdArrowBack size={20} />
+                <MdArrowBack size={20} className={mirror ? '-scale-x-100' : undefined} />
               </button>
             ) : null}
           </div>
         </div>
         <div className='flex min-w-0 flex-1 items-center justify-center gap-1'>
-          {onSpeak ? (
-            <button
-              type='button'
-              aria-label={_('Speak')}
-              title={_('Speak')}
-              aria-pressed={!!speaking}
-              onClick={onSpeak}
-              className={clsx(
-                'btn btn-ghost btn-square btn-xs shrink-0',
-                speaking
-                  ? 'text-base-content not-eink:animate-pulse'
-                  : 'text-base-content/60 hover:text-base-content not-eink:hover:bg-base-200/60',
-              )}
-            >
-              <MdVolumeUp size={18} />
-            </button>
-          ) : null}
-          <span data-testid='dict-title' className='line-clamp-1 min-w-0 font-bold'>
-            {currentWord}
-          </span>
+          {isSearching && onSearch ? (
+            <DictionarySearchField word={currentWord} autoFocus onSearch={onSearch} />
+          ) : (
+            <>
+              {onSpeak ? (
+                <button
+                  type='button'
+                  aria-label={_('Speak')}
+                  title={_('Speak')}
+                  aria-pressed={!!speaking}
+                  onClick={onSpeak}
+                  className={clsx(
+                    'btn btn-ghost btn-square btn-xs shrink-0',
+                    speaking
+                      ? 'text-base-content not-eink:animate-pulse'
+                      : 'text-base-content/60 hover:text-base-content not-eink:hover:bg-base-200/60',
+                  )}
+                >
+                  <MdVolumeUp size={18} />
+                </button>
+              ) : null}
+              <span data-testid='dict-title' className='line-clamp-1 min-w-0 font-bold'>
+                {currentWord}
+              </span>
+              {onStartSearch ? (
+                <button
+                  ref={searchButtonRef}
+                  type='button'
+                  aria-label={_('Search')}
+                  title={_('Search')}
+                  onClick={(e) => {
+                    openedFromKeyboard.current = hasVisibleFocus(e.currentTarget);
+                    onStartSearch();
+                  }}
+                  className={clsx(iconButtonClassName, 'shrink-0')}
+                >
+                  <LuSearch size={16} />
+                </button>
+              ) : null}
+            </>
+          )}
         </div>
         <div className='flex'>
           {onPin ? (
@@ -827,10 +1091,34 @@ interface DictionaryResultsBodyProps extends DictionaryResultsState {
   /** In the Notebook a tap only unfolds a card: one that clears a selection
    * must not fold it and lose the place (#7788). */
   keepOpenOnTap?: boolean;
+  /** Direction of where it sits: the Notebook panel's when docked, else the UI's. */
+  dir?: 'ltr' | 'rtl';
 }
+
+/** The words selected in an entry in `body`: one line, short enough to look up. */
+const selectedWords = (body: HTMLElement | null): string => {
+  const selection = document.getSelection();
+  // Firefox points inside the shadow root of an MDict entry, the others at its host.
+  const root = selection?.anchorNode?.getRootNode();
+  const node = root instanceof ShadowRoot ? root.host : selection?.anchorNode;
+  const element = node instanceof Element ? node : node?.parentElement;
+  if (!body?.contains(element ?? null) || !element?.closest('[data-dict-content]')) return '';
+  return (
+    selection
+      ?.toString()
+      .trim()
+      .match(/^.{1,60}$/)?.[0] ?? ''
+  );
+};
 
 export const DictionaryResultsBody: React.FC<DictionaryResultsBodyProps> = ({
   visibleDefinitionProviders,
+  missedProviders,
+  similarWords,
+  startSearch,
+  search,
+  stepEntry,
+  canGoBack,
   webSearchProviders,
   webSearchFirst,
   cards,
@@ -847,14 +1135,54 @@ export const DictionaryResultsBody: React.FC<DictionaryResultsBodyProps> = ({
   zoomedImageSrc,
   closeZoomedImage,
   keepOpenOnTap = false,
+  dir,
 }) => {
   const _ = useTranslation();
+  const mirror = (dir ?? getDirFromUILanguage()) === 'rtl';
   const safeAreaInsets = useThemeStore((s) => s.safeAreaInsets);
-  const contextTranslators = getLLMTranslators();
+  const aiServices = getAIServices();
+  const similarWordsId = useId();
+
+  // A long press or a double click selects a word. The delay also keeps the
+  // button there for a tap on it that clears the selection first.
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const [selected, setSelected] = useState('');
+  useEffect(() => {
+    const update = debounce(() => setSelected(selectedWords(bodyRef.current)), 250);
+    document.addEventListener('selectionchange', update);
+    return () => {
+      update.cancel();
+      document.removeEventListener('selectionchange', update);
+    };
+  }, []);
 
   // `first:pt-2` keeps the leading section's tighter top padding whichever of
   // the two comes first.
   const sectionClassName = 'px-4 pt-4 first:pt-2';
+
+  // A section of its own, so it stays in place (and keeps the focus) when a
+  // built-in dictionary still loading above turns out not to have the word.
+  const similarWordsSection = similarWords.length > 0 && (
+    <section className={clsx(sectionClassName, 'text-sm')}>
+      <h4 id={similarWordsId} className='mb-2'>
+        {_('Similar words')}
+      </h4>
+      <ul aria-labelledby={similarWordsId} className='flex flex-wrap gap-2'>
+        {similarWords.map((word) => (
+          <li key={word}>
+            <button
+              type='button'
+              dir='auto'
+              onClick={() => search(word)}
+              className='eink-bordered border-base-content/20 not-eink:hover:bg-base-200/60 focus-visible:ring-base-content/15 min-h-8 rounded-full border px-3 focus-visible:outline-hidden focus-visible:ring-2'
+            >
+              {word}
+            </button>
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
 
   const definitionsSection = visibleDefinitionProviders.length > 0 && (
     <section className={sectionClassName}>
@@ -880,7 +1208,8 @@ export const DictionaryResultsBody: React.FC<DictionaryResultsBodyProps> = ({
                   if (keepOpenOnTap && expanded) return;
                   // Releasing a drag that selected text isn't a tap (#7731). A
                   // double click still toggles twice, as before.
-                  if (e.detail < 2 && document.getSelection()?.isCollapsed === false) return;
+                  // `isCollapsed` is true for a selection inside an MDict's shadow root.
+                  if (e.detail < 2 && document.getSelection()?.toString()) return;
                   const path = e.nativeEvent.composedPath();
                   for (const node of path) {
                     if (node === e.currentTarget) break;
@@ -888,11 +1217,24 @@ export const DictionaryResultsBody: React.FC<DictionaryResultsBodyProps> = ({
                       const tag = node.tagName;
                       if (tag === 'A' || tag === 'BUTTON' || tag === 'IMG' || tag === 'SELECT')
                         return;
+                      // Folding the card would hide what this tap just opened.
+                      if (expanded && (tag === 'SUMMARY' || tag === 'INPUT')) return;
+                      // A tap on a label is followed by one on its input.
+                      if (
+                        node instanceof HTMLLabelElement &&
+                        node.control &&
+                        node.control !== path[0] &&
+                        !node.control.matches(':disabled')
+                      )
+                        return;
                     }
                   }
+                  if (expanded && path[0] instanceof Element && opensPopup(path[0])) return;
                   toggleExpanded(p.id);
                 }}
                 onKeyDown={(e) => {
+                  // A button in the card gets its own keys.
+                  if (e.target !== e.currentTarget) return;
                   if (e.key === 'Enter' || e.key === ' ') {
                     e.preventDefault();
                     toggleExpanded(p.id);
@@ -923,18 +1265,47 @@ export const DictionaryResultsBody: React.FC<DictionaryResultsBodyProps> = ({
                       'line-clamp-4 max-h-40 overflow-hidden [-webkit-box-orient:vertical] [display:-webkit-box]',
                   )}
                 />
-                {!isLoading && (
-                  <div className='border-base-content/10 -me-4 mt-2 border-b pb-2'>
-                    {p.id === BUILTIN_PROVIDER_IDS.context && contextTranslators.length > 1 ? (
+                {/* Stays while the next entry loads, for the arrow to keep the focus. */}
+                {(!isLoading || (canGoBack && p.headwordsNear)) && (
+                  <div
+                    className={clsx(
+                      'border-base-content/10 -me-4 mt-2 border-b pb-2',
+                      p.headwordsNear && 'flex items-center',
+                    )}
+                  >
+                    {p.id === BUILTIN_PROVIDER_IDS.context && aiServices.length > 1 ? (
                       <Select
-                        ariaLabel={_('AI Translator')}
-                        value={getContextTranslator()?.id ?? ''}
+                        ariaLabel={_('AI Service')}
+                        value={getAIService('dictionary')?.id ?? ''}
                         onChange={(e) => setContextTranslator(e.target.value)}
-                        options={contextTranslators.map((t) => ({ value: t.id, label: t.name }))}
+                        options={aiServices.map((t) => ({ value: t.id, label: t.name }))}
                         className='not-eink:opacity-60 focus-visible:ring-base-content/15 -ms-3 h-6 min-h-6 text-xs focus-visible:ring-2'
                       />
                     ) : (
                       <span className='not-eink:opacity-60 text-xs'>{sourceLabel}</span>
+                    )}
+                    {p.headwordsNear && (
+                      <div className='-my-1 ms-auto me-2 flex shrink-0 gap-3'>
+                        {([-1, 1] as const).map((step) => (
+                          <button
+                            key={step}
+                            type='button'
+                            aria-label={step < 0 ? _('Previous') : _('Next')}
+                            title={step < 0 ? _('Previous') : _('Next')}
+                            onClick={() => void stepEntry(p, step)}
+                            className='touch-target btn btn-ghost btn-square text-base-content/60 hover:text-base-content not-eink:hover:bg-base-200/60 h-8 min-h-8 w-8'
+                          >
+                            {step < 0 ? (
+                              <MdChevronLeft size={20} className={clsx(mirror && '-scale-x-100')} />
+                            ) : (
+                              <MdChevronRight
+                                size={20}
+                                className={clsx(mirror && '-scale-x-100')}
+                              />
+                            )}
+                          </button>
+                        ))}
+                      </div>
                     )}
                   </div>
                 )}
@@ -943,6 +1314,23 @@ export const DictionaryResultsBody: React.FC<DictionaryResultsBodyProps> = ({
           );
         })}
       </ul>
+    </section>
+  );
+
+  const failedProviders = missedProviders.filter((p) => cards[p.id]?.state === 'error');
+  const missedSection = missedProviders.length > 0 && (
+    <section className={clsx(sectionClassName, 'text-sm')}>
+      <h3 className='not-eink:opacity-60 mb-2 text-xs font-medium uppercase tracking-wide'>
+        {_('Dictionaries')}
+      </h3>
+      {failedProviders.length < missedProviders.length && <p>{_('No results found')}</p>}
+      {failedProviders.length > 0 && (
+        <p>
+          {_('Unable to search {{dictionaries}}', {
+            dictionaries: failedProviders.map((p) => _(p.label)).join(', '),
+          })}
+        </p>
+      )}
     </section>
   );
 
@@ -961,10 +1349,13 @@ export const DictionaryResultsBody: React.FC<DictionaryResultsBodyProps> = ({
                 target={isTauri ? undefined : '_blank'}
                 rel='noopener noreferrer'
                 onClick={(e) => onWebSearchClickTauri(e, p.id)}
-                className='hover:bg-base-200/40 flex w-full items-center justify-between rounded-md px-2 py-3 text-left text-sm no-underline'
+                className='hover:bg-base-200/40 flex w-full items-center justify-between rounded-md px-2 py-3 text-start text-sm no-underline'
               >
                 <span>{_(p.label)}</span>
-                <MdChevronRight className='not-eink:opacity-60' size={18} />
+                <MdChevronRight
+                  className={clsx('not-eink:opacity-60', mirror && '-scale-x-100')}
+                  size={18}
+                />
               </a>
             </li>
           );
@@ -974,7 +1365,7 @@ export const DictionaryResultsBody: React.FC<DictionaryResultsBodyProps> = ({
   );
 
   return (
-    <div className='flex h-full flex-col'>
+    <div ref={bodyRef} className='relative flex h-full flex-col'>
       <div className='flex-1 overflow-y-auto'>
         {noProvidersAtAll ? (
           <div className='flex h-full flex-col items-center justify-center px-6 text-center'>
@@ -988,15 +1379,38 @@ export const DictionaryResultsBody: React.FC<DictionaryResultsBodyProps> = ({
         ) : webSearchFirst ? (
           <>
             {webSearchSection}
-            {definitionsSection}
+            {definitionsSection || missedSection}
+            {similarWordsSection}
           </>
         ) : (
           <>
-            {definitionsSection}
+            {definitionsSection || missedSection}
+            {similarWordsSection}
             {webSearchSection}
           </>
         )}
       </div>
+      {selected && startSearch && (
+        <div
+          className={clsx(
+            'pointer-events-none absolute inset-x-0 flex justify-center',
+            // Chrome on Android covers the end of the page with a search bar.
+            !isTauri && getOSPlatform() === 'android' ? 'bottom-22' : 'bottom-3',
+          )}
+          style={{ paddingBottom: (safeAreaInsets?.bottom ?? 0) * 0.33 }}
+        >
+          <button
+            type='button'
+            onClick={() => {
+              setSelected('');
+              search(selectedWords(bodyRef.current) || selected);
+            }}
+            className='touch-target btn btn-contrast btn-sm pointer-events-auto rounded-full px-4'
+          >
+            {_('Look up')}
+          </button>
+        </div>
+      )}
       {zoomedImageSrc && (
         <ModalPortal showOverlay={false}>
           <ImageViewer

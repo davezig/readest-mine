@@ -1,14 +1,24 @@
 import * as CFI from 'foliate-js/epubcfi.js';
+import type { BookNote } from '@/types/book';
+import type { BookDoc } from '@/libs/document';
 
 const unwrapCfi = (cfi: string): string => {
   const match = cfi.match(/^epubcfi\((.+)\)$/);
   return match ? match[1]! : cfi;
 };
 
+const CFI_STEP_DELIMITERS = new Set(['/', '!', ':', '[', ',', '@', '~']);
+
+const isCfiPrefix = (cfiInner: string, locationInner: string): boolean => {
+  if (!locationInner || !cfiInner.startsWith(locationInner)) return false;
+  if (cfiInner.length === locationInner.length) return true;
+  return CFI_STEP_DELIMITERS.has(cfiInner[locationInner.length]!);
+};
+
 export function isCfiInLocation(cfi: string, location: string | null | undefined): boolean {
   if (!cfi || !location) return false;
   if (cfi === location) return true;
-  if (cfi && unwrapCfi(cfi).startsWith(unwrapCfi(location))) return true;
+  if (isCfiPrefix(unwrapCfi(cfi), unwrapCfi(location))) return true;
 
   const start = CFI.collapse(location);
   const end = CFI.collapse(location, true);
@@ -20,6 +30,18 @@ export function isCfiInLocation(cfi: string, location: string | null | undefined
     return false;
   }
 }
+
+// Whether a live bookmark falls on the page at this location.
+export const isLocationBookmarked = (
+  booknotes: BookNote[] | undefined,
+  location: string | null | undefined,
+): boolean =>
+  (booknotes ?? []).some(
+    (booknote) =>
+      booknote.type === 'bookmark' &&
+      !booknote.deletedAt &&
+      isCfiInLocation(booknote.cfi, location),
+  );
 
 /**
  * Batch variant of {@link isCfiInLocation}. The standalone function calls
@@ -60,7 +82,7 @@ export function createCfiLocationMatcher(
   return (cfi: string): boolean => {
     if (!cfi) return false;
     if (cfi === location) return true;
-    if (unwrapCfi(cfi).startsWith(unwrappedLocation)) return true;
+    if (isCfiPrefix(unwrapCfi(cfi), unwrappedLocation)) return true;
     if (start === null || end === null) return false;
     try {
       return CFI.compare(cfi, start) >= 0 && CFI.compare(cfi, end) <= 0;
@@ -126,7 +148,10 @@ export function isMalformedLocationCfi(cfi: string): boolean {
     const isEmptyPath = (segment: unknown): boolean =>
       Array.isArray(segment) &&
       segment.every((group) => Array.isArray(group) && group.length === 0);
-    return isEmptyPath(parts.start) || isEmptyPath(parts.end);
+    // The bug left the body as the parent. Below it, an empty start is the start
+    // of the block that the page begins and ends in.
+    const isInBody = parts.parent.at(-1).length <= 1;
+    return (isInBody && isEmptyPath(parts.start)) || isEmptyPath(parts.end);
   } catch {
     return false;
   }
@@ -140,6 +165,18 @@ export function getIndexFromCfi(cfi: string): number | null {
     return null;
   }
 }
+
+/**
+ * The index of the section a CFI points into. It is the CFI's spine step, except
+ * in a feed, whose CFIs carry a stable slot for their article: only the book
+ * knows where that is, and gives -1 for an article it doesn't have.
+ */
+export const getSectionIndex = (book: BookDoc | null | undefined, cfi: string): number | null => {
+  const step = getIndexFromCfi(cfi);
+  return step !== null && book?.sections && step >= book.sections.length
+    ? (book.resolveCFI?.(cfi)?.index ?? step)
+    : step;
+};
 
 /**
  * Extract the EPUB CFI "spine prefix" — the portion that identifies the

@@ -8,6 +8,7 @@
 , cargo-tauri
 , nodejs
 , pkg-config
+, cmake
 , webkitgtk_4_1
 , wrapGAppsHook3
 , gtk3
@@ -22,6 +23,8 @@
 , gst_all_1
 , fetchurl
 , runCommand
+, libglvnd
+, libayatana-appindicator
 ,
 }:
 let
@@ -43,6 +46,8 @@ rustPlatform.buildRustPackage (finalAttrs: {
 
             ../packages
             ../patches
+
+            ../.cargo
 
             ../package.json
             ../pnpm-lock.yaml
@@ -104,7 +109,7 @@ rustPlatform.buildRustPackage (finalAttrs: {
     # Regenerate whenever pnpm-lock.yaml changes: the nix-deps-check workflow
     # fails on pull requests that change the lockfile and prints the expected
     # hash in its log.
-    hash = "sha256-n0yreTUZp7Kgqh+S52YavEbtfjBH1NdmMLdetDE+Bj0=";
+    hash = "sha256-OJX5ltm+GO7DZzrm6w7S3eYICw/l+stq4QGZfmiTISs=";
     pnpmInstallFlags = [
       # Increase number of fetch attempts to work around timeout issues on slow
       # networks: "TimeoutError: The operation was aborted due to timeout".
@@ -117,13 +122,16 @@ rustPlatform.buildRustPackage (finalAttrs: {
   };
 
   cargoRoot = "../..";
-  cargoHash = "sha256-ojlnuxI5XFLRGFU3Y9PRVeMjYo05myeqWrTzpUEZE8M=";
+  cargoHash = "sha256-iq8I6cYZcAz3fo7iNRhOgnomMZ9GG+iSebIbxvzBUNs=";
 
   buildAndTestSubdir = "src-tauri";
 
   # The CEF runtime instead of wry (see src-tauri/Cargo.toml).
   buildFeatures = [ "cef" ];
   buildNoDefaultFeatures = true;
+  # Tauri starts in src-tauri here and takes the turso plugin for the frontend
+  # folder, so it compares that plugin's @tauri-apps/api with our tauri crate.
+  tauriBuildFlags = [ "--ignore-version-mismatches" ];
   # The test binaries link libcef.so, which the build sandbox cannot load; the
   # Rust unit tests run in the pull-request workflow (`pnpm test:rust`).
   doCheck = false;
@@ -131,6 +139,16 @@ rustPlatform.buildRustPackage (finalAttrs: {
   # The shared X11 list includes dlopen dependencies that autoPatchelf cannot
   # discover; put them on the RUNPATH so they are available at run time.
   runtimeDependencies = linuxDependencies.x11;
+
+  # runtimeDependencies only reaches the RUNPATH of the readest binary itself.
+  # ANGLE dlopens libGL.so.1 from CEF's own libraries, whose RUNPATH does not
+  # include it, so without a search path the GPU process has no OpenGL and
+  # Chromium falls back to software compositing.
+  preFixup = ''
+    gappsWrapperArgs+=(
+      --prefix LD_LIBRARY_PATH : "${lib.makeLibraryPath [ libglvnd ]}"
+    )
+  '';
 
   postPatch = ''
     substituteInPlace src-tauri/tauri.conf.json \
@@ -159,6 +177,8 @@ rustPlatform.buildRustPackage (finalAttrs: {
     pnpmConfigHook
     pnpm_11
     pkg-config
+    # Builds the bundled libopus (opusic-sys).
+    cmake
     rustPlatform.bindgenHook
     wrapGAppsHook3
     autoPatchelfHook
@@ -175,6 +195,9 @@ rustPlatform.buildRustPackage (finalAttrs: {
     librsvg
     openssl
     glib-networking
+    # Tauri 2.13 also counts the tray icon of the Windows build here, and stops
+    # without this library.
+    libayatana-appindicator
   ] ++ linuxDependencies.cef ++ [
     # TTS
     gst_all_1.gstreamer
@@ -204,6 +227,10 @@ rustPlatform.buildRustPackage (finalAttrs: {
     printf '{"type": "minimal", "name": "%s", "sha1": "%s"}\n' \
       "${finalAttrs.cefDist.archiveName}" "${finalAttrs.cefDist.sha1}" > "$CEF_PATH/archive.json"
   '' + ''
+    # Cargo's setup hook asks for a system AWS-LC. Build the crate's own copy:
+    # .cargo/config.toml turns off its seeding from CPU timing, which can abort.
+    export AWS_LC_SYS_USE_SYSTEM=0
+
     # set up pdfjs and simplecc
     pnpm setup-vendors
 

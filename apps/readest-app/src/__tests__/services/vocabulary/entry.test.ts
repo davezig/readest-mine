@@ -121,6 +121,27 @@ describe('addOccurrence', () => {
 });
 
 describe('mergeEntries', () => {
+  it('merges three copies to one group and hint in any order', () => {
+    const copy = (parent: string, at: number, modifiedAt: number, hint: string) =>
+      entry({ hint, modifiedAt, group: { parent, at } });
+    const a = copy('en:go', 2, 2, 'other');
+    const b = copy('en:run', 3, 1, 'old');
+    const c = copy('en:run', 1, 4, 'late');
+    for (const [x, y, z] of [
+      [a, b, c],
+      [a, c, b],
+      [b, a, c],
+      [b, c, a],
+      [c, a, b],
+      [c, b, a],
+    ] as const) {
+      expect(mergeEntries(mergeEntries(x, y), z)).toMatchObject({
+        hint: 'late',
+        group: { parent: 'en:run', at: 3 },
+      });
+    }
+  });
+
   it('keeps the same display word whatever the argument order', () => {
     const a = entry({ word: 'Serendipity', modifiedAt: 0 });
     const b = entry({ word: 'serendipity', modifiedAt: 0 });
@@ -142,6 +163,19 @@ describe('mergeEntries', () => {
     expect(m.occurrences.map((o) => o.sentence)).toEqual(['B.', 'A.']);
     expect(mergeEntries(b, a)).toEqual(m);
   });
+  // A CrossPoint lookup from a book that isn't in the library has no hash, and
+  // its word stands in for the sentence.
+  it('keeps the same word from two books without a hash apart', () => {
+    const fromBook = (title: string, at: number) =>
+      occ('Curiouser', at, { bookHash: undefined, bookTitle: title, cfi: undefined });
+    const a = entry({ occurrences: [fromBook('Alice', 5)] });
+    const b = entry({ occurrences: [fromBook('Looking-Glass', 7), fromBook('Alice', 6)] });
+    expect(mergeEntries(a, b).occurrences.map((o) => [o.bookTitle, o.at])).toEqual([
+      ['Looking-Glass', 7],
+      ['Alice', 6],
+    ]);
+  });
+
   it('keeps a delete that is newer than every occurrence', () => {
     const deleted = entry({ deletedAt: 20, modifiedAt: 20, occurrences: [] });
     const old = entry({ state: 'learning', modifiedAt: 10, occurrences: [occ('A.', 5)] });

@@ -21,10 +21,13 @@ struct NativePaperArgs: Decodable {
   let rtl: Bool?
   let progress: Double?
   let grabY: Double?
+  let row: Double?
   let commit: Bool?
   let velocity: Double?
   let columns: Int?
   let flip: Bool?
+  let slide: Bool?
+  let origin: Double?
 }
 
 private struct PaperError: LocalizedError {
@@ -140,6 +143,13 @@ final class NativePaperTurn {
   private var rtl = false
   private var progress: Float = 0
   private var grabY: Float = 0.5
+  private var columns = 1
+  /// How far the finger has dragged the sheet, in page widths, its own `grabY`, and where on the
+  /// page it went down.
+  private var dragged = 0.0
+  private var draggedY = 0.5
+  private var draggedRow = 0.5
+  private let poses = NativePaperMesh()
   private var width: CGFloat = 1
   private var height: CGFloat = 1
   private var finger = false
@@ -157,8 +167,11 @@ final class NativePaperTurn {
   private var flipFrame = [Float](repeating: 0, count: PageFlipModel.frameSize)
   private var flipping = false
   private var flipVisible = true
-  private var flipGrabX = 0.9
-  private var regionX: CGFloat = 0
+  private var regionY: CGFloat = 0
+  // Slide: how far the finger had gone, in page widths, when it took the page.
+  // The page leaves from under it, without a jump.
+  private var sliding = false
+  private var slideOrigin = 0.0
   private var pending: [Pending] = []
   private var captures: [Int: Pending] = [:]
   private var latestCapture: [String: Int] = [:]
@@ -295,7 +308,7 @@ final class NativePaperTurn {
     }
     view = sheet
     sheet.place(webView.convert(rect, to: container))
-    regionX = rect.minX
+    regionY = rect.minY
     width = rect.width
     height = rect.height
     return true
@@ -344,6 +357,7 @@ final class NativePaperTurn {
         progress = 0
         grabY = 0.5
         flipping = false
+        sliding = false
         view.setFlip(nil)
         try view.scene(current, current, true, false, 0, 0.5, 1)
         view.alpha = 1
@@ -364,47 +378,40 @@ final class NativePaperTurn {
         destination = args.destination ?? ""
         forward = args.forward ?? true
         rtl = args.rtl ?? false
+        columns = args.columns ?? 1
         cancelled = false
         completeRequested = false
-        progress = Float(args.progress ?? 0)
-        grabY = Float(args.grabY ?? 0.5)
+        let distance = args.progress ?? 0
         trackNativeTouch = finger && !released
-        let bufferedRelease = released && progress > 0
-        if bufferedRelease { progress = min(progress, 0.5) }
+        let bufferedRelease = released && distance > 0
         // A spread turns as a curl.
-        flipping = (args.flip ?? false) && (args.columns ?? 1) < 2
+        sliding = args.slide ?? false
+        slideOrigin = args.origin ?? 0
+        flipping = (args.flip ?? false) && !sliding && (args.columns ?? 1) < 2
         if flipping {
-          // A forward sheet is held where the finger took it; a backward one
-          // is taken by its free edge, off the page.
-          if !forward {
-            flipGrabX = 1
-          } else if trackNativeTouch {
-            let x = Double(min(max((down.x - regionX) / width, 0), 1))
-            flipGrabX = rtl ? 1 - x : x
-          } else {
-            flipGrabX = 0.9
-          }
-          if released {
-            flip.reset()
-          } else {
-            flip.beginDrag(flipGrabX, Double(grabY), CACurrentMediaTime())
-            dragFlip()
-          }
-          pushFlip()
-        } else {
-          view.setFlip(nil)
+          if released { flip.reset() } else { flip.beginDrag(!forward, CACurrentMediaTime()) }
         }
-        if trackNativeTouch { updateFinger() }
-        try view.scene(current, destination, forward, rtl, progress, grabY, args.columns ?? 1)
+        if released && !bufferedRelease {
+          // A tap starts from the flat sheet.
+          dragged = 0
+          progress = 0
+          grabY = Float(args.grabY ?? 0.5)
+        } else if trackNativeTouch {
+          updateFinger()
+        } else {
+          drag(
+            bufferedRelease ? min(distance, 0.5) : distance, args.grabY ?? 0.5, args.row ?? 0.5)
+        }
+        if flipping { pushFlip() } else { view.setFlip(nil) }
+        try view.scene(
+          current, destination, forward, rtl, progress, grabY, columns, slide: sliding)
         active = true
         dragging = !bufferedRelease
         view.alpha = 1
         p.resolve(["touchTracked": trackNativeTouch])
       case "move":
         if active && dragging && !finger && animationPending == nil {
-          progress = Float(args.progress ?? 0)
-          grabY = Float(args.grabY ?? 0.5)
-          if flipping { dragFlip() }
+          drag(args.progress ?? 0, args.grabY ?? 0.5, args.row ?? 0.5)
           requestDraw()
         }
         p.resolve()
@@ -539,18 +546,34 @@ final class NativePaperTurn {
 
   /// Translate the latest finger position into the current sheet pose.
   private func updateFinger() {
-    let distance = forward != rtl ? down.x - last.x : last.x - down.x
-    progress = Float(min(max(distance / width, 0), 1))
-    grabY = Float(0.5 + (last.y - down.y) / height)
-    if flipping { dragFlip() }
+    drag(
+      min(max(fingerDistance() - slideOrigin, 0), 1), Double(0.5 + (last.y - down.y) / height),
+      Double(min(max((down.y - regionY) / height, 0), 1)))
   }
 
-  /// Drag the flipped sheet. A backward one arrives past its fold, so it shows from the first move.
-  private func dragFlip() {
-    let edge = PageFlipModel.minPressedEdgeX
-    let x =
-      forward ? flipGrabX - Double(progress) : edge - (1 + edge) * Double(progress)
-    flip.moveDrag(x, Double(grabY), CACurrentMediaTime())
+  /// How far the finger has gone in the turn's direction, in page widths.
+  private func fingerDistance() -> Double {
+    Double((forward != rtl ? down.x - last.x : last.x - down.x) / width)
+  }
+
+  /// Pose the sheet for a finger that has moved `distance` page widths: its edge moves as far.
+  private func drag(_ distance: Double, _ y: Double, _ row: Double) {
+    dragged = distance
+    draggedY = y
+    draggedRow = row
+    if sliding {
+      progress = Float(distance)
+    } else if flipping {
+      progress = Float(distance)
+      grabY = Float(y)
+      flip.moveDrag(distance, CACurrentMediaTime())
+    } else {
+      (progress, grabY) = pose(distance, y)
+    }
+  }
+
+  private func pose(_ distance: Double, _ y: Double) -> (progress: Float, grabY: Float) {
+    poses.following(Double(width), Double(height), distance, y, draggedRow, forward, columns)
   }
 
   /// Hand the sheet's current frame to the view, noting whether any of it is on the page.
@@ -591,21 +614,37 @@ final class NativePaperTurn {
     let from = progress
     let span = abs(animationTarget - from)
     let velocity = abs(args.velocity ?? 0)
-    let duration = max(
-      100, min(240, velocity > 0.3 ? Double(span) * Double(width) / velocity : 240 * Double(span)))
+    let boost = PageSlide.boost((args.velocity ?? 0) * (animationTarget < from ? -1 : 1))
+    let duration =
+      sliding
+      ? PageSlide.duration(Double(span), boost)
+      : max(
+        100, min(240, velocity > 0.3 ? Double(span) * Double(width) / velocity : 240 * Double(span)))
     if span < 0.001 { return completeAnimation() }
+    // A dragged sheet leaves at the finger's speed and gathers pace; a tapped one turns evenly.
+    var start = 1.0
+    if dragged > 0 && !sliding {
+      let frame = 1000.0 / 60
+      let next = min(max(dragged + (args.velocity ?? 0) * frame / Double(width), 0), 1)
+      let pace = Double((pose(next, draggedY).progress - from) / (animationTarget - from))
+      start = min(max(pace * duration / frame, 0), 1)
+    }
     var lastTime: CFTimeInterval = 0
     var elapsed = 0.0
     animation = FrameLink { [weak self] _, now in
       guard let self, self.animationPending === p, p.live else { return }
       // A stalled frame advances the clock by at most 1/6 of the minimum
       // duration, so a hitch slows the sheet instead of skipping poses.
-      if lastTime != 0 { elapsed += min(max((now - lastTime) * 1000, 0), 100.0 / 6) }
+      if lastTime != 0 {
+        let ms = min(max((now - lastTime) * 1000, 0), 100.0 / 6)
+        elapsed += self.sliding ? PageSlide.step(ms, duration, self.completeRequested) : ms
+      }
       lastTime = now
       // A following gesture accelerates the tail, keeping the 100 ms minimum.
-      let settle = self.completeRequested ? min(duration, 100) : duration
+      let settle = self.completeRequested && !self.sliding ? min(duration, 100) : duration
       let t = min(elapsed / settle, 1)
-      self.progress = from + (self.animationTarget - from) * Float(t)
+      let eased = self.sliding ? PageSlide.ease(t, boost) : t * (start + (1 - start) * t)
+      self.progress = from + (self.animationTarget - from) * Float(eased)
       if t < 1 { self.draw() } else { self.completeAnimation() }
     }
   }
@@ -700,6 +739,7 @@ final class NativePaperView: UIView {
     // Page Flip draws whole-page passes over the flat page, untested by depth.
     let flipPipeline: MTLRenderPipelineState
     let shadowPipeline: MTLRenderPipelineState
+    let edgePipeline: MTLRenderPipelineState
     let overlayDepthState: MTLDepthStencilState
     let nearest: MTLSamplerState
     let linear: MTLSamplerState
@@ -722,6 +762,7 @@ final class NativePaperView: UIView {
   private var columns = 1
   private var progress: Float = 0
   private var grabY: Float = 0.5
+  private var sliding = false
   /// The latest `PageFlipModel.frame`, or nil to curl this scene.
   private var flipFrame: [Float]?
 
@@ -784,7 +825,8 @@ final class NativePaperView: UIView {
       device: device, queue: queue,
       pipeline: try device.makeRenderPipelineState(descriptor: descriptor),
       depthState: depthState, flipPipeline: try overlay("flipFragment"),
-      shadowPipeline: try overlay("shadowFragment"), overlayDepthState: overlayDepthState,
+      shadowPipeline: try overlay("shadowFragment"), edgePipeline: try overlay("edgeFragment"),
+      overlayDepthState: overlayDepthState,
       nearest: nearest, linear: linear)
     shared = gpu
     return gpu
@@ -838,19 +880,26 @@ final class NativePaperView: UIView {
     }
   }
 
-  /// Select the resident source and destination pages and draw the initial pose.
+  /// Select the resident source and destination pages and draw the initial pose, as a
+  /// `slide` or else on paper.
   func scene(
     _ from: String, _ to: String, _ forwards: Bool, _ mirrored: Bool, _ p: Float, _ y: Float,
-    _ spreadColumns: Int
+    _ spreadColumns: Int, slide: Bool = false
   ) throws {
     guard textures[from] != nil, textures[to] != nil else {
       throw PaperError("Native page textures are not ready")
+    }
+    // Used last, so `upload` drops the page farther from the reader than these two.
+    for key in [from, to] {
+      keys.removeAll { $0 == key }
+      keys.append(key)
     }
     current = from
     destination = to
     forward = forwards
     rtl = mirrored
     columns = spreadColumns
+    sliding = slide
     try draw(p, y)
   }
 
@@ -909,14 +958,18 @@ final class NativePaperView: UIView {
     let base = forward ? destination : current
     let sheet = forward ? current : destination
     let pose = forward ? progress : 1 - progress
-    try drawPage(encoder, base, 0, 0.5)
-    if let flipFrame, columns < 2 {
-      drawFlip(encoder, sheet, flipFrame)
-    } else if columns >= 2 {
-      // A backward spread turn is the previous spread's forward turn, reversed.
-      try drawPage(encoder, sheet, pose, grabY, columns, back: base)
+    if sliding {
+      try drawSlide(encoder)
     } else {
-      try drawPage(encoder, sheet, pose, grabY)
+      try drawPage(encoder, base, 0, 0.5)
+      if let flipFrame, columns < 2 {
+        drawFlip(encoder, sheet, flipFrame)
+      } else if columns >= 2 {
+        // A backward spread turn is the previous spread's forward turn, reversed.
+        try drawPage(encoder, sheet, pose, grabY, columns, back: base)
+      } else {
+        try drawPage(encoder, sheet, pose, grabY)
+      }
     }
     encoder.endEncoding()
     commands.commit()
@@ -947,6 +1000,30 @@ final class NativePaperView: UIView {
     // the projected, moving leaf needs interpolation.
     encoder.setFragmentSamplerState(p <= 0 ? gpu.nearest : gpu.linear, index: 0)
     encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: mesh.count / 6)
+  }
+
+  /// Draw the leaving page and its edge's shadow over the page beneath, moved by the viewport.
+  private func drawSlide(_ encoder: MTLRenderCommandEncoder) throws {
+    let left = forward != rtl
+    // Whole pixels, so the moving text stays as sharp as the page.
+    let shift = Int((Float(pixelsWide) * progress).rounded())
+    let shadow = Int((PageSlide.shadowPoints * contentScaleFactor).rounded())
+    try drawPage(encoder, destination, 0, 0.5)
+    // Where the shadow starts, how far it reaches (leftwards if negative), and its darkness.
+    var edge = SIMD3<Float>(
+      Float(left ? pixelsWide - shift : shift), Float(left ? shadow : -shadow),
+      PageSlide.shadowAlpha(pixelsWide - shift, shadow))
+    encoder.setDepthStencilState(gpu.overlayDepthState)
+    encoder.setRenderPipelineState(gpu.edgePipeline)
+    encoder.setFragmentBytes(&edge, length: MemoryLayout<SIMD3<Float>>.size, index: 0)
+    encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+    encoder.setRenderPipelineState(gpu.pipeline)
+    encoder.setDepthStencilState(gpu.depthState)
+    encoder.setViewport(
+      MTLViewport(
+        originX: Double(left ? -shift : shift), originY: 0, width: Double(pixelsWide),
+        height: Double(pixelsHigh), znear: 0, zfar: 1))
+    try drawPage(encoder, current, 0, 0.5)
   }
 
   /// Draw the flipped sheet's cast shadow, then the sheet, over the flat page beneath.
@@ -1065,6 +1142,11 @@ final class NativePaperView: UIView {
       float sourceY = 0.5 + (position.y / page.y - 0.5) / flipScale(visible.z);
       float4 paper = tex.sample(s, float2(clamp(sourceX, 0.0, 1.0), clamp(sourceY, 0.0, 1.0)));
       return float4(paper.rgb * visible.y, 1.0);
+    }
+    // Slide's shadow, darkest at the page's edge.
+    fragment float4 edgeFragment(FlipOut in [[stage_in]], constant float3 &edge [[buffer(0)]]) {
+      float t = (in.position.x - edge.x) / edge.y;
+      return float4(0.0, 0.0, 0.0, t < 0.0 ? 0.0 : edge.z * max(0.0, 1.0 - t));
     }
     fragment float4 shadowFragment(FlipOut in [[stage_in]], constant float4 *frame [[buffer(0)]],
                                    constant float2 &page [[buffer(1)]],

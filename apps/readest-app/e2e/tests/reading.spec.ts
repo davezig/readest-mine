@@ -1,4 +1,5 @@
 import { expect, test } from '../fixtures/base';
+import { SAMPLE_PDF } from '../fixtures/books';
 
 test.describe('Reading', () => {
   test('opens an EPUB and turns pages', async ({ openBook }) => {
@@ -42,6 +43,20 @@ test.describe('Reading', () => {
     await expect(history).toHaveCount(0);
   });
 
+  test('returns to the previous PDF page after a thumbnail jump', async ({ page, openBook }) => {
+    const reader = await openBook(SAMPLE_PDF);
+    await reader.openSection(1);
+    await expect.poll(() => reader.readingProgress()).toBe(2);
+
+    await reader.openSidebar();
+    await reader.sidebar.getByRole('button', { name: 'Page 5', exact: true }).click();
+    await expect.poll(() => reader.readingProgress()).toBe(5);
+
+    const history = page.getByRole('group', { name: 'Navigation History' });
+    await history.getByRole('button', { name: /^Go Back/ }).click();
+    await expect.poll(() => reader.readingProgress()).toBe(2);
+  });
+
   test('returns to the reading position after stepping through search results', async ({
     page,
     openBook,
@@ -77,10 +92,12 @@ test.describe('Reading', () => {
 
     await reader.revealFooter();
     const slider = page.getByRole('slider', { name: 'Jump to Location' });
+    // The label previews the slider before the jump runs, so the second move
+    // can come while the first one's jump still loads: Back skips both.
     await slider.fill('50');
     await expect.poll(() => reader.readingProgress()).toBeGreaterThan(start);
     await slider.fill('70');
-    await expect.poll(() => reader.readingProgress()).toBeGreaterThan(60);
+    await expect.poll(() => reader.locationFraction()).toBeGreaterThan(0.6);
     await goBack.click();
     await expect.poll(() => reader.readingProgress()).toBe(start);
   });

@@ -35,6 +35,7 @@ describe("ReadestSync furthest page read (WebDAV)", function()
                 localsend_enabled = false,
             },
             ui = {
+                bookmark = {},
                 document = {
                     info = { has_pages = false },
                     getPageCount = function() return TOTAL end,

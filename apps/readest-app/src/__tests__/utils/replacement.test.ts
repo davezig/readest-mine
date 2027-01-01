@@ -356,6 +356,45 @@ describe('proofreadTransformer', () => {
       // Both "The" and "the" should be replaced
       expect(result).toContain('THE cat and THE dog');
     });
+
+    // Such a pattern froze every book (#9542).
+    test.each([
+      ['x*', '<p>one xx two</p>', '<p>one - two</p>'],
+      // Flagged as Unicode, where a match can't start inside a surrogate pair.
+      ['[é]*', '<p>\u{1F600} é b</p>', '<p>\u{1F600} - b</p>'],
+      ['(?=two)', '<p>one two</p>', '<p>one two</p>'],
+    ])('leaves alone what %s matches as empty', async (pattern, content, expected) => {
+      const rules: ProofreadRule[] = [
+        {
+          id: '1',
+          scope: 'book',
+          pattern,
+          replacement: '-',
+          enabled: true,
+          isRegex: true,
+          caseSensitive: true,
+          order: 1,
+          wholeWord: false,
+        },
+      ];
+      // A loop that doesn't move on never returns, so end it from inside.
+      const exec = RegExp.prototype.exec;
+      let calls = 0;
+      const spy = vi.spyOn(RegExp.prototype, 'exec').mockImplementation(function (
+        this: RegExp,
+        text: string,
+      ) {
+        if (this.source.includes(pattern) && ++calls > 100) throw new Error('matches for ever');
+        return exec.call(this, text);
+      });
+      try {
+        await expect(
+          proofreadTransformer.transform(createMockContext(rules, content)),
+        ).resolves.toContain(expected);
+      } finally {
+        spy.mockRestore();
+      }
+    });
   });
 
   describe('selection scope', () => {
@@ -892,6 +931,63 @@ describe('proofreadTransformer', () => {
     });
   });
 
+  // Rules run on each other's output, so together they can multiply the text (#9542).
+  describe('rules that grow the text', () => {
+    const createRule = (order: number, pattern: string, replacement: string): ProofreadRule => ({
+      id: `${order}`,
+      scope: 'book',
+      pattern,
+      replacement,
+      enabled: true,
+      isRegex: false,
+      caseSensitive: true,
+      order,
+      wholeWord: true,
+    });
+    const transformText = async (rules: ProofreadRule[], text: string) => {
+      const result = await proofreadTransformer.transform(
+        createMockContext(rules, `<p>${text}</p>`),
+      );
+      return new DOMParser().parseFromString(result, 'text/html').querySelector('p')!.textContent!;
+    };
+
+    test('skips the rule that grows the text too far, and still applies the next', async () => {
+      const tenfold = Array(10).fill('a').join(' ');
+      const rules = [1, 2, 3, 4, 5].map((order) => createRule(order, 'a', tenfold));
+      const text = await transformText([...rules, createRule(6, 'end', 'END')], 'a end');
+
+      // The first four make 10,000 of it. The fifth would make 100,000.
+      expect(text.match(/a/g)).toHaveLength(10_000);
+      expect(text.endsWith(' END')).toBe(true);
+    });
+
+    test('lets a long section grow in proportion', async () => {
+      const long = 'x'.repeat(200_000);
+      const replacement = 'y'.repeat(150_000);
+      const text = await transformText([createRule(1, 'a', replacement)], `${long} a`);
+
+      expect(text).toHaveLength(350_001);
+    });
+
+    test('measures a section after its selection rules', async () => {
+      const selection: ProofreadRule = {
+        ...createRule(1, 'test', 'x'.repeat(100_006)),
+        scope: 'selection',
+        cfi: 'epubcfi(/6/14!/4/2,/1:0,/1:4)',
+      };
+      const result = await proofreadTransformer.transform(
+        createMockContext(
+          [selection, createRule(2, 'end', 'THE END')],
+          '<p>test end</p>',
+          undefined,
+          'epubcfi(/6/14)',
+        ),
+      );
+
+      expect(result).toContain('xxx THE END</p>');
+    });
+  });
+
   describe('enabled/disabled rules', () => {
     test('should skip disabled rules', async () => {
       const rules: ProofreadRule[] = [
@@ -1050,6 +1146,84 @@ describe('proofreadTransformer', () => {
       // Text in <script> and <style> should remain unchanged
       expect(result).toContain('var text = "test"');
       expect(result).toContain('.text { color: red; }');
+    });
+  });
+
+  describe('apostrophes', () => {
+    const replace = async (over: Partial<ProofreadRule>, text: string) => {
+      const rule: ProofreadRule = {
+        id: '1',
+        scope: 'book',
+        pattern: '',
+        replacement: '',
+        enabled: true,
+        isRegex: false,
+        caseSensitive: true,
+        order: 1,
+        wholeWord: true,
+        ...over,
+      };
+      const result = await proofreadTransformer.transform(
+        createMockContext([rule], `<p>${text}</p>`, 'a.html', 'epubcfi(/6/14)'),
+      );
+      return new DOMParser().parseFromString(result, 'text/html').querySelector('p')?.textContent;
+    };
+
+    // Books print U+2019 where a keyboard types U+0027.
+    test.each([
+      ["isn't", 'is not', 'It isn’t so, isn’t it?', 'It is not so, is not it?'],
+      ['isn’t', 'is not', "It isn't so.", 'It is not so.'],
+      ["isn't", "ain't", "It isn’t, it isn't.", "It ain't, it ain't."],
+      ["goin'", 'going', 'He was goin’ home.', 'He was going home.'],
+      ["'tis", 'it is', 'And ’tis so.', 'And it is so.'],
+      ["'90s", 'nineties', 'In the ’90s.', 'In the nineties.'],
+      ["y'all'd", 'you would', 'If y’all’d go.', 'If you would go.'],
+      ["l'été", 'summer', 'Dans l’été.', 'Dans summer.'],
+    ])('replaces %s with %s in "%s"', async (pattern, replacement, text, expected) => {
+      expect(await replace({ pattern, replacement }, text)).toBe(expected);
+    });
+
+    test('keeps whole words and case', async () => {
+      const text = 'Isn’t it? It isn’ts.';
+      expect(await replace({ pattern: "isn't", replacement: 'is not' }, text)).toBe(text);
+    });
+
+    test.each([
+      ["o'", 'of', 'At five o’clock.'],
+      ["l'a", 'la', 'Dans l’aéroport.'],
+    ])('does not replace %s inside a longer word', async (pattern, replacement, text) => {
+      expect(await replace({ pattern, replacement }, text)).toBe(text);
+    });
+
+    test.each(["'cause", '’cause'])('does not take an opening quote for %s', async (pattern) => {
+      const text = 'The ‘cause’ of it.';
+      expect(await replace({ pattern, replacement: 'because' }, text)).toBe(text);
+    });
+
+    test('matches a quote mark that is not part of a word as it is', async () => {
+      expect(await replace({ pattern: '’', replacement: '”' }, "‘a’ 'b'")).toBe("‘a” 'b'");
+      expect(await replace({ pattern: '’ he', replacement: '” he' }, "‘No.’ he, 'No.' he")).toBe(
+        "‘No.” he, 'No.' he",
+      );
+      const rule = { pattern: '’ I don’t', replacement: '” I don’t' };
+      expect(await replace(rule, "'No.' I don't, ‘No.’ I don't")).toBe(
+        "'No.' I don't, ‘No.” I don’t",
+      );
+    });
+
+    test('leaves the apostrophe of a regex as written', async () => {
+      const rule = { pattern: "isn't", replacement: 'is not', isRegex: true };
+      expect(await replace(rule, "It isn’t, it isn't.")).toBe('It isn’t, it is not.');
+    });
+
+    test('replaces the selected word, not a like one just before it', async () => {
+      const rule: Partial<ProofreadRule> = {
+        scope: 'selection',
+        pattern: 'isn’t',
+        replacement: 'is not',
+        cfi: 'epubcfi(/6/14!/4/2,/1:10,/1:15)',
+      };
+      expect(await replace(rule, "It isn't, isn’t it?")).toBe("It isn't, is not it?");
     });
   });
 

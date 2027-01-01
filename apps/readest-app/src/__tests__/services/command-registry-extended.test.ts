@@ -48,6 +48,7 @@ import {
   CommandItem,
   CommandRegistryOptions,
   CommandCategory,
+  getSettingsItemPanel,
 } from '@/services/commandRegistry';
 
 function createMockOptions(
@@ -65,11 +66,28 @@ function createMockOptions(
     showAbout: vi.fn(),
     toggleTelemetry: vi.fn(),
     isDesktop: false,
+    isMobile: false,
+    isMobileApp: false,
+    isAndroidApp: false,
+    hasEinkRefresh: false,
     ...overrides,
   };
 }
 
 describe('buildCommandRegistry', () => {
+  // #9518, #10174: the rows are in the mobile apps only.
+  it.each([
+    ['Open Links in App', 'settings.control.openLinksInApp'],
+    ['Long Press to Select Text', 'settings.control.longPressToSelect'],
+  ])('finds %s only in the mobile apps', (label, id) => {
+    const found = (isMobileApp: boolean) =>
+      searchCommands(label, buildCommandRegistry(createMockOptions({ isMobileApp }))).some(
+        ({ item }) => item.id === id,
+      );
+    expect(found(true)).toBe(true);
+    expect(found(false)).toBe(false);
+  });
+
   it('should return an array of command items', () => {
     const items = buildCommandRegistry(createMockOptions());
     expect(items.length).toBeGreaterThan(0);
@@ -121,6 +139,13 @@ describe('buildCommandRegistry', () => {
     // Control panel items use panelLabel 'Behavior'
     const controlItem = items.find((i) => i.id === 'settings.control.scrolledMode');
     expect(controlItem!.panelLabel).toBe('t:Behavior');
+  });
+
+  it('opens each settings search result on the panel it is listed under', () => {
+    const items = buildCommandRegistry(createMockOptions());
+    const settingsItems = items.filter((i) => i.category === 'settings');
+    const opened = settingsItems.map((i) => [i.id, getSettingsItemPanel(i.id)]);
+    expect(opened).toEqual(settingsItems.map((i) => [i.id, i.panel]));
   });
 
   it('should call openSettingsPanel when settings item action is invoked', () => {

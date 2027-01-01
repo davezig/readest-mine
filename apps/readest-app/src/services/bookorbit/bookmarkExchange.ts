@@ -1,5 +1,12 @@
 import type { BookNote } from '@/types/book';
-import type { ChapterResolver, IdentityResolver, PositionResolver } from './annotationExchange';
+import {
+  type ChangedHere,
+  type ChapterResolver,
+  type IdentityResolver,
+  keepLocalChanges,
+  type NoteIdResolver,
+  type PositionResolver,
+} from './annotationExchange';
 import { bookOrbitKey, bookOrbitNoteId, formatKoDatetime, normalizeKoChapter } from './noteMapping';
 import type {
   BookmarkAckApplied,
@@ -37,6 +44,7 @@ export const buildBookmarkExchangeBook = (
   chapterForNote: ChapterResolver,
   watermark: number,
   maxChanges = MAX_CHANGES_PER_REQUEST,
+  replacedHashes: string[] = [],
 ): BuiltBookmarkExchange => {
   const live = liveBookmarks(notes);
   const keys = [];
@@ -53,7 +61,9 @@ export const buildBookmarkExchangeBook = (
     .map((note): KoBookmark => {
       const bookmark: KoBookmark = { datetime: identityOf(note), pos: note.xpointer0! };
       if (note.page != null) bookmark.pageno = note.page;
-      const pulled = note.id === bookOrbitNoteId(hash, 'bookmark', note.xpointer0!);
+      const pulled = [hash, ...replacedHashes].some(
+        (version) => note.id === bookOrbitNoteId(version, 'bookmark', note.xpointer0!),
+      );
       const label = pulled ? note.note || note.text : note.note;
       if (label) bookmark.note = label.slice(0, MAX_NOTE_LENGTH);
       const chapter = normalizeKoChapter(chapterForNote(note));
@@ -81,6 +91,8 @@ export const applyBookmarkResult = async (
   keyToNote: Map<string, BookNote>,
   resolvePosition: PositionResolver,
   now: number,
+  changedHere: ChangedHere = () => false,
+  noteIdOf: NoteIdResolver = (...position) => bookOrbitNoteId(bookHash, ...position),
 ): Promise<BookmarkApplyPlan> => {
   const upserts: BookNote[] = [];
   const deleteNoteIds: string[] = [];
@@ -93,7 +105,7 @@ export const applyBookmarkResult = async (
       applied.push({ serverId: add.serverId, status: 'failed' });
       continue;
     }
-    const id = bookOrbitNoteId(bookHash, 'bookmark', add.pos);
+    const id = noteIdOf('bookmark', add.pos);
     const identityDatetime = formatKoDatetime(now);
     upserts.push({
       id,
@@ -105,6 +117,8 @@ export const applyBookmarkResult = async (
       page: resolved.page ?? add.pageno ?? undefined,
       createdAt: now,
       updatedAt: now,
+      // Lands on the tombstone of a bookmark deleted here at the same position.
+      deletedAt: null,
     });
     applied.push({
       serverId: add.serverId,
@@ -123,8 +137,7 @@ export const applyBookmarkResult = async (
   });
 
   return {
-    upserts,
-    deleteNoteIds,
+    ...keepLocalChanges(upserts, deleteNoteIds, changedHere),
     ack: { hash: result.hash, applied, deleted },
     identities,
   };

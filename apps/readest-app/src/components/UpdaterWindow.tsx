@@ -14,6 +14,7 @@ import { isTauriAppPlatform } from '@/services/environment';
 import { useTranslator } from '@/hooks/useTranslator';
 import { useTranslation } from '@/hooks/useTranslation';
 import { useSearchParams } from 'next/navigation';
+import { getAppIconSrc } from '@/utils/appIcon';
 import { getAppVersion } from '@/utils/version';
 import { tauriDownload } from '@/utils/transfer';
 import { installPackage, verifyUpdateSignature, installNightlyUpdate } from '@/utils/bridge';
@@ -332,7 +333,7 @@ export const UpdaterContent = ({
           });
           return;
         }
-        // Windows-portable / Linux-AppImage / Android: download, verify, install.
+        // Windows-portable / Linux-AppImage / Android / e-reader: download, verify, install.
         const fileName = n.url.split('/').pop() || `Readest_${n.version}`;
         let filePath: string;
         if (n.platformKey.includes('portable')) {
@@ -344,6 +345,12 @@ export const UpdaterContent = ({
           filePath = await appService!.resolveFilePath(fileName, 'Cache');
         }
         await downloadWithProgress(n.url, filePath, onEvent);
+        if (window.__READEST_PACKAGE) {
+          // Readest Lite checks the signature itself, installs and starts again:
+          // this only ever returns to say that it failed.
+          await invoke('install_update', { path: filePath, signature: n.signature });
+          return;
+        }
         const ok = await verifyUpdateSignature(filePath, n.signature, READEST_UPDATER_PUBKEY);
         if (!ok) {
           console.error('Nightly signature verification failed; aborting install');
@@ -557,7 +564,13 @@ export const UpdaterContent = ({
       <div className='flex w-full max-w-2xl flex-col gap-4'>
         <div className='flex flex-col justify-center gap-4 sm:flex-row sm:items-start'>
           <div className='flex items-center justify-center'>
-            <Image src='/icon.png' alt='Logo' className='h-20 w-20' width={64} height={64} />
+            <Image
+              src={getAppIconSrc(appService?.isEink)}
+              alt='Logo'
+              className='h-20 w-20'
+              width={64}
+              height={64}
+            />
           </div>
 
           {checkUpdate ? (
@@ -594,7 +607,9 @@ export const UpdaterContent = ({
                               ? `${Math.floor(contentLength / 1024 / 1024)} MB`
                               : '0 MB',
                           })
-                        : _('Download finished')}
+                        : window.__READEST_PACKAGE
+                          ? _('Installing…')
+                          : _('Download finished')}
                     </p>
                   </div>
                 )}
@@ -602,8 +617,10 @@ export const UpdaterContent = ({
                 <div className={clsx('card-actions', isDownloading && 'hidden sm:flex')}>
                   <button
                     className={clsx(
-                      'btn btn-warning text-base-100 px-6 font-bold',
-                      (!update || isDownloading) && 'btn-disabled',
+                      'btn btn-warning px-6 font-bold',
+                      // The dialog's one action: solid ink on e-ink while it
+                      // can be pressed, like the delete confirmation.
+                      !update || isDownloading ? 'btn-disabled' : 'eink-contrast',
                     )}
                     onClick={handleDownloadInstall}
                   >
@@ -694,6 +711,9 @@ export const UpdaterContent = ({
   );
 };
 
+// A page still loading has no window yet: what it should show waits for it.
+let pendingEvent: CustomEvent | null = null;
+
 export const setUpdaterWindowVisible = (
   visible: boolean,
   latestVersion: string,
@@ -701,13 +721,12 @@ export const setUpdaterWindowVisible = (
   checkUpdate = true,
   nightlyUpdate?: ResolvedNightlyUpdate,
 ) => {
+  const event = new CustomEvent('setDialogVisibility', {
+    detail: { visible, latestVersion, lastVersion, checkUpdate, nightlyUpdate },
+  });
   const dialog = document.getElementById('updater_window');
-  if (dialog) {
-    const event = new CustomEvent('setDialogVisibility', {
-      detail: { visible, latestVersion, lastVersion, checkUpdate, nightlyUpdate },
-    });
-    dialog.dispatchEvent(event);
-  }
+  if (dialog) dialog.dispatchEvent(event);
+  else pendingEvent = event;
 };
 
 export const UpdaterWindow = () => {
@@ -736,6 +755,8 @@ export const UpdaterWindow = () => {
     if (el) {
       el.addEventListener('setDialogVisibility', handleCustomEvent as EventListener);
     }
+    if (pendingEvent) handleCustomEvent(pendingEvent);
+    pendingEvent = null;
 
     return () => {
       if (el) {

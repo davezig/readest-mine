@@ -10,9 +10,11 @@ import {
   MdWifiTethering,
   MdLabelOutline,
   MdOutlineArchive,
+  MdOutlineQueue,
 } from 'react-icons/md';
 import { IoShareSocialOutline } from 'react-icons/io5';
 import { LuFolderPlus } from 'react-icons/lu';
+import { TbMusicDown } from 'react-icons/tb';
 import { useKeyDownActions } from '@/hooks/useKeyDownActions';
 import { useTranslation } from '@/hooks/useTranslation';
 import { isMd5 } from '@/utils/md5';
@@ -36,6 +38,7 @@ interface SelectModeActionsProps {
   onStatus: () => void;
   // Queues every cloud-only book in the selection, groups included (#5244).
   onDownload: () => void;
+  onOfflineAudio?: () => void;
   // The macOS / iPad share popover is anchored to the selected book's
   // cover (located via its data-book-hash attribute), not to this
   // button — the user's visual focus is on the cover they just tapped.
@@ -47,6 +50,9 @@ interface SelectModeActionsProps {
   sendNearbyEnabled?: boolean;
   onSendNearby?: () => void;
   onPack?: () => void;
+  onMerge?: () => void;
+  // False unless the selection is two or more books, all of them EPUBs.
+  canMerge?: boolean;
   onDelete: () => void;
   onCancel: () => void;
   // Reports the popup's rendered height (including its safe-area padding) so the
@@ -66,10 +72,13 @@ const SelectModeActions: React.FC<SelectModeActionsProps> = ({
   onDetails,
   onStatus,
   onDownload,
+  onOfflineAudio,
   onSend,
   sendNearbyEnabled = false,
   onSendNearby,
   onPack,
+  onMerge,
+  canMerge = false,
   onDelete,
   onCancel,
   onHeightChange,
@@ -177,6 +186,15 @@ const SelectModeActions: React.FC<SelectModeActionsProps> = ({
           <MdOutlineCloudDownload />
           <div>{_('Download')}</div>
         </button>
+        {onOfflineAudio && (
+          <button
+            onClick={onOfflineAudio}
+            className='flex flex-col items-center justify-center gap-1'
+          >
+            <TbMusicDown />
+            <div>{_('Audio')}</div>
+          </button>
+        )}
         {sendEnabled && (
           <button
             onClick={onSend}
@@ -211,6 +229,20 @@ const SelectModeActions: React.FC<SelectModeActionsProps> = ({
           >
             <MdOutlineArchive />
             <div>{_('Pack')}</div>
+          </button>
+        )}
+        {onMerge && (
+          <button
+            onClick={onMerge}
+            disabled={!canMerge}
+            title={_('Merge EPUBs in selection order')}
+            className={clsx(
+              'flex flex-col items-center justify-center gap-1',
+              !canMerge && 'btn-disabled opacity-50',
+            )}
+          >
+            <MdOutlineQueue />
+            <div>{_('Merge')}</div>
           </button>
         )}
         <button

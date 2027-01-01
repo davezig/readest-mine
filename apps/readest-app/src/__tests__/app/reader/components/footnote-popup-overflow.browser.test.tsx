@@ -51,7 +51,7 @@ vi.mock('@/store/themeStore', () => ({
   getThemeCode: () => ({}),
 }));
 vi.mock('@/store/customFontStore', () => ({
-  useCustomFontStore: () => ({ getLoadedFonts: () => [] }),
+  useCustomFontStore: () => ({ getLoadedFonts: () => [], loadUsedFonts: async () => {} }),
 }));
 vi.mock('@/app/reader/hooks/useFoliateEvents', () => ({
   useFoliateEvents: (_view: unknown, handlers?: { onLinkClick?: (event: Event) => void }) => {
@@ -63,6 +63,7 @@ vi.mock('@/app/reader/utils/footnoteHeuristics', () => ({
   linksToDeclaredNote: () => false,
   isLinkTargetVisible: () => true,
 }));
+vi.mock('@/app/reader/utils/transientHighlight', () => ({ showTransientHighlight: () => {} }));
 vi.mock('@/app/reader/utils/annotatorUtil', () => ({ drawAnnotationOverlay: () => {} }));
 vi.mock('@/utils/style', () => ({
   applyLinkHitArea: () => {},
@@ -70,6 +71,7 @@ vi.mock('@/utils/style', () => ({
   getBaseFontFamily: () => h.fontFamily,
   getBaseFontSize: () => 16,
   getStyles: () => '',
+  getTextStrokeWidth: () => '0em',
   getFootnoteStyles: () => '',
   getThemeCode: () => ({ bg: '#fff', fg: '#000' }),
 }));
@@ -89,12 +91,17 @@ vi.mock('foliate-js/footnotes.js', () => {
   }
   return { FootnoteHandler };
 });
+// Layout only: the X-Ray's names (#8227) bring in stores this event mock can't serve.
+vi.mock('@/app/reader/hooks/useXRayNames', () => ({ useXRayNames: () => {} }));
+
 vi.mock('@/utils/event', () => ({
   eventDispatcher: {
     on: (name: string, cb: (e: CustomEvent) => void) => {
       if (name === 'footnote-popup') h.dispatchFootnote = (detail) => cb({ detail } as CustomEvent);
     },
     off: () => {},
+    onSync: () => {},
+    offSync: () => {},
     dispatch: () => {},
   },
 }));
@@ -140,6 +147,7 @@ const openLinkedFootnote = (noteWritingMode?: string) => {
     );
     view.dispatchEvent(new CustomEvent('relocate', { detail: {} }));
   });
+  return view;
 };
 
 beforeEach(() => {
@@ -389,9 +397,9 @@ describe('footnote popup box (#5999)', () => {
 describe('jump-to-location button placement (#5998)', () => {
   const jumpButton = () => document.querySelector<HTMLElement>('[aria-label="Jump to Location"]')!;
 
-  const cornerOfPopup = () => {
+  const cornerOfPopup = (control = jumpButton()) => {
     const popup = popupContainer().getBoundingClientRect();
-    const button = jumpButton().getBoundingClientRect();
+    const button = control.getBoundingClientRect();
     const center = { x: (button.left + button.right) / 2, y: (button.top + button.bottom) / 2 };
     return {
       vertical: center.y > (popup.top + popup.bottom) / 2 ? 'bottom' : 'top',
@@ -403,6 +411,23 @@ describe('jump-to-location button placement (#5998)', () => {
     render(<FootnotePopup bookKey='book-1' bookDoc={{} as BookDoc} />);
     openLinkedFootnote();
 
+    expect(cornerOfPopup()).toEqual({ vertical: 'bottom', horizontal: 'right' });
+  });
+
+  test('mirrors Back in an RTL interface while an LTR book keeps its jump corner', () => {
+    render(
+      <div lang='ar' dir='rtl'>
+        <FootnotePopup bookKey='book-1' bookDoc={{} as BookDoc} />
+      </div>,
+    );
+    const view = openLinkedFootnote();
+    act(() => {
+      view.dispatchEvent(new CustomEvent('link', { detail: { a: anchor, href: '#second-note' } }));
+    });
+
+    const back = popupContainer().querySelector<HTMLButtonElement>('[aria-label="Back"]')!;
+    expect(cornerOfPopup(back)).toEqual({ vertical: 'top', horizontal: 'right' });
+    expect(getComputedStyle(back.querySelector('svg')!).scale).toBe('-1 1');
     expect(cornerOfPopup()).toEqual({ vertical: 'bottom', horizontal: 'right' });
   });
 

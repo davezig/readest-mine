@@ -1,6 +1,6 @@
 import { BookNote, BookSearchMatch, BookSearchResult, ViewSettings } from '@/types/book';
 import type { FoliateView } from '@/types/view';
-import { getIndexFromCfi } from '@/utils/cfi';
+import { getSectionIndex } from '@/utils/cfi';
 
 export const DIALOGUE_SPAN_CLASS = 'readest-dialogue';
 export const DIALOGUE_BLOCK_CLASS = 'readest-dialogue-block';
@@ -125,7 +125,7 @@ const collectEntries = (
   return { entries, text, blocks };
 };
 
-const findRegions = (text: string, blocks: TextBlock[]): Region[] => {
+const findRegions = (text: string, blocks: TextBlock[], maxLength = MAX_QUOTE_LENGTH): Region[] => {
   const raw: Region[] = [];
   // Whitespace between elements is not a paragraph. Include skipped text in
   // the leading character so code cannot hide narration before an opening mark.
@@ -137,7 +137,7 @@ const findRegions = (text: string, blocks: TextBlock[]): Region[] => {
     CONTINUED_DIALOGUE_PATTERN.lastIndex = 0;
     const match = CONTINUED_DIALOGUE_PATTERN.exec(content);
     if (!match || !next.firstCharacterEligible || match[0][0] !== next.firstCharacter) continue;
-    const limit = match[0][0] === '‘' ? 301 : MAX_QUOTE_LENGTH;
+    const limit = match[0][0] === '‘' ? 301 : maxLength;
     if (match[0].length > limit) continue;
     raw.push({ start: block.start + match.index, end: block.start + content.length });
   }
@@ -147,7 +147,7 @@ const findRegions = (text: string, blocks: TextBlock[]): Region[] => {
     while ((match = pattern.exec(text))) {
       // Too long: rescan from the next character, so quotes inside the
       // rejected span are still found.
-      if (match[0].length > MAX_QUOTE_LENGTH) {
+      if (match[0].length > maxLength) {
         pattern.lastIndex = match.index + 1;
         if (pattern === DIALOGUE_PATTERN && match[0][0] === '‘') {
           // The long alternative won before the loose fallback could run.
@@ -176,6 +176,9 @@ const findRegions = (text: string, blocks: TextBlock[]): Region[] => {
   }
   return regions;
 };
+
+/** The quotes of one paragraph's text, in the marks of any language: as long as they are. */
+export const findDialogue = (text: string): Region[] => findRegions(text, [], Infinity);
 
 const wrapSlice = (doc: Document, node: Text, start: number, end: number): void => {
   if (start >= end) return;
@@ -290,11 +293,11 @@ export const refreshViewDialogueHighlight = (
           note.type === 'annotation' &&
           note.style &&
           !note.deletedAt &&
-          getIndexFromCfi(note.cfi) === index,
+          getSectionIndex(view.book, note.cfi) === index,
       )
       .forEach((note) => view.addAnnotation(note));
     searchCfis
-      .filter((cfi) => getIndexFromCfi(cfi) === index)
+      .filter((cfi) => getSectionIndex(view.book, cfi) === index)
       .forEach((cfi) =>
         view.addAnnotation({ value: SEARCH_PREFIX + cfi } as BookNote & { value: string }),
       );

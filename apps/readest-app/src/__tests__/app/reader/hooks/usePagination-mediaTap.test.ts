@@ -76,11 +76,11 @@ const setup = (columnCount = 1, renderer: Record<string, unknown> = {}) => {
     usePagination(BOOK_KEY, { current: view as unknown as FoliateView }, { current: container }),
   );
   // The reader's iframe handlers post from the app window itself.
-  const tap = async (screenX: number, source: MessageEventSource | null = window) => {
+  const tap = async (tappedX: number, source: MessageEventSource | null = window) => {
     await act(async () => {
       await result.current.handlePageFlip(
         new MessageEvent('message', {
-          data: { bookKey: BOOK_KEY, type: 'iframe-single-click', screenX, media: MEDIA },
+          data: { bookKey: BOOK_KEY, type: 'iframe-single-click', tappedX, media: MEDIA },
           source,
         }),
       );
@@ -108,6 +108,8 @@ describe('usePagination tap on a page-filling image (#6424)', () => {
     const { view, tap } = setup();
     await tap(900);
     expect(view.next).toHaveBeenCalledTimes(1);
+    // A tap may turn again once the turned page is on screen
+    expect(view.next).toHaveBeenCalledWith(undefined, { discrete: true });
     expect(postSpy).not.toHaveBeenCalled();
   });
 

@@ -28,6 +28,14 @@ const h = vi.hoisted(() => ({
         createdAt: 1,
         updatedAt: 1,
       },
+      {
+        id: 'form-1',
+        type: 'form',
+        cfi: 'epubcfi(/6/2!/4/4,/3,/4)',
+        note: 'my answer',
+        createdAt: 1,
+        updatedAt: 1,
+      },
     ],
     viewSettings: {},
   },
@@ -39,6 +47,8 @@ const h = vi.hoisted(() => ({
     vertical: false,
   },
   onExport: null as null | OnExport,
+  exported: {} as Record<string, { booknotes: { id: string }[] }>,
+  notebook: undefined as string | undefined,
 }));
 
 const settings = {
@@ -146,8 +156,9 @@ vi.mock('@/app/reader/hooks/useNotesSync', () => ({ useNotesSync: () => {} }));
 vi.mock('@/app/reader/hooks/useBookOrbitNotesSync', () => ({ useBookOrbitNotesSync: () => {} }));
 vi.mock('@/app/reader/hooks/useGrimmoryNotesSync', () => ({ useGrimmoryNotesSync: () => {} }));
 vi.mock('@/app/reader/hooks/useReadwiseSync', () => ({ useReadwiseSync: () => {} }));
-vi.mock('@/app/reader/hooks/useHardcoverSync', () => ({ useHardcoverSync: () => {} }));
+vi.mock('@/app/reader/hooks/useHardcoverSync', () => ({ useHardcoverSync: () => ({}) }));
 vi.mock('@/app/reader/hooks/usePageboundSync', () => ({ usePageboundSync: () => {} }));
+vi.mock('@/app/reader/hooks/useNeoDBSync', () => ({ useNeoDBSync: () => {} }));
 vi.mock('@/app/reader/hooks/useNotionSync', () => ({ useNotionSync: () => {} }));
 vi.mock('@/app/reader/hooks/useFoliateEvents', () => ({ useFoliateEvents: () => {} }));
 vi.mock('@/app/reader/hooks/useRendererInputListeners', () => ({
@@ -199,8 +210,18 @@ vi.mock('@/app/reader/components/annotator/ProofreadPopup', () => ({ default: ()
 vi.mock('@/app/reader/components/annotator/ExportMarkdownDialog', () => ({
   // Stand-in for the dialog: hand its onExport back to the test so it can
   // confirm an export the way the real Save / Share buttons would.
-  default: ({ onExport }: { onExport: OnExport }) => {
+  default: ({
+    onExport,
+    booknoteGroups,
+    notebook,
+  }: {
+    onExport: OnExport;
+    booknoteGroups: typeof h.exported;
+    notebook?: string;
+  }) => {
     h.onExport = onExport;
+    h.exported = booknoteGroups;
+    h.notebook = notebook;
     return null;
   },
 }));
@@ -264,6 +285,39 @@ describe('Annotator export confirmation on macOS', () => {
       '# notes',
       expect.objectContaining({ share: true }),
     );
+    expect(toasts).toEqual([]);
+  });
+
+  // What the reader typed into the book's own fields is not an annotation.
+  test('leaves form answers out of the export', async () => {
+    await openExportDialog();
+
+    const ids = Object.values(h.exported).flatMap((g) => g.booknotes.map((note) => note.id));
+    expect(ids).toEqual(['note-1']);
+  });
+
+  // The Notebook page is an optional section of the export, so a book whose
+  // only notes are on that page still has something to export.
+  test('hands the Notebook page to the dialog, even with no annotations', async () => {
+    const booknotes = h.config.booknotes;
+    h.config.booknotes = [
+      {
+        id: 'notebook',
+        type: 'notebook',
+        cfi: 'epubcfi(/6/2!/4/2)',
+        note: '# My thoughts',
+        createdAt: 1,
+        updatedAt: 1,
+      },
+    ];
+    try {
+      await openExportDialog();
+    } finally {
+      h.config.booknotes = booknotes;
+    }
+
+    expect(h.notebook).toBe('# My thoughts');
+    expect(Object.values(h.exported)).toEqual([]);
     expect(toasts).toEqual([]);
   });
 });

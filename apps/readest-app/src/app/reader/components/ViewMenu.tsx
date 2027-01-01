@@ -1,18 +1,24 @@
 import clsx from 'clsx';
-import React, { useEffect } from 'react';
-import { useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { BiMoon, BiSun } from 'react-icons/bi';
 import { PiGear, PiChartBar, PiCardsThree } from 'react-icons/pi';
 import { TbSunMoon } from 'react-icons/tb';
 import { MdZoomOut, MdZoomIn, MdCheck, MdInfoOutline, MdOutlineSensors } from 'react-icons/md';
 import { MdRemove, MdAdd, MdContrast } from 'react-icons/md';
-import { MdDevices, MdOutlineFlag, MdRestartAlt, MdSync, MdSyncProblem } from 'react-icons/md';
+import {
+  MdCrop,
+  MdDevices,
+  MdOutlineFlag,
+  MdRestartAlt,
+  MdSync,
+  MdSyncProblem,
+} from 'react-icons/md';
 import { IoMdExpand } from 'react-icons/io';
 import { IoShareOutline } from 'react-icons/io5';
 import { setReadingStatsDialogVisible } from '@/components/stats/ReadingStatsDialog';
 import { setVocabularyDialogVisible } from '@/components/vocabulary/VocabularyDialog';
-import { TbArrowAutofitWidth } from 'react-icons/tb';
+import { TbArrowAutofitHeight, TbArrowAutofitWidth } from 'react-icons/tb';
 import { TbColumns1, TbColumns2 } from 'react-icons/tb';
 import { TbCarouselVertical, TbCarouselHorizontal } from 'react-icons/tb';
 
@@ -25,7 +31,6 @@ import {
   CONTRAST_STEP,
 } from '@/services/constants';
 import { useEnv } from '@/context/EnvContext';
-import { useAuth } from '@/context/AuthContext';
 import { useThemeStore } from '@/store/themeStore';
 import { useReaderStore } from '@/store/readerStore';
 import { useBookConfig, useBookData } from '@/store/bookDataStore';
@@ -58,14 +63,15 @@ const ViewMenu: React.FC<ViewMenuProps> = ({
 }) => {
   const _ = useTranslation();
   const router = useRouter();
-  const { user } = useAuth();
   const { envConfig, appService } = useEnv();
   const { setSettingsDialogOpen, setSettingsDialogBookKey } = useSettingsStore();
   const { getView, getViewSettings, getViewState, getProgress, setViewSettings, recreateViewer } =
     useReaderStore();
   const config = useBookConfig(bookKey)!;
   const bookData = useBookData(bookKey)!;
+  const trimKey = bookData.book?.format === 'PDF' ? 'trimPDFMargins' : 'trimComicMargins';
   const viewSettings = getViewSettings(bookKey)!;
+  const pdfCrop = bookData.book?.format === 'PDF' ? viewSettings.pdfCrop : undefined;
   const viewState = getViewState(bookKey);
 
   const { themeMode, setThemeMode } = useThemeStore();
@@ -83,13 +89,29 @@ const ViewMenu: React.FC<ViewMenuProps> = ({
   const [zoomLevel, setZoomLevel] = useState(viewSettings!.zoomLevel!);
   const [contrast, setContrast] = useState(viewSettings!.contrast ?? 100);
   const [zoomMode, setZoomMode] = useState(viewSettings!.zoomMode!);
+  const [scrolledZoomMode, setScrolledZoomMode] = useState(viewSettings!.scrolledZoomMode);
+  // Vertical scrolling has a fit of its own. The gapless strip of Webtoon Mode
+  // is always as wide as the view.
+  const hasScrolledFit = isScrolledMode && scrolledDirection === 'vertical' && !webtoonMode;
+  // Horizontal scrolling and Webtoon Mode have no fit to choose (#9592).
+  const hasFit = !isScrolledMode || hasScrolledFit;
+  // The zoom level is relative to the fit: only at 100% does the page fit.
+  const isFitted = hasFit && Math.round(zoomLevel) === 100;
+  const shownZoomMode = isFitted && (hasScrolledFit ? scrolledZoomMode : zoomMode);
+  const chooseZoomMode = (mode: 'fit-page' | 'fit-width' | 'fit-height') => {
+    if (!hasScrolledFit) setZoomMode(mode);
+    else if (mode !== 'fit-height') setScrolledZoomMode(mode);
+    resetZoom();
+  };
   const [spreadMode, setSpreadMode] = useState(viewSettings!.spreadMode!);
   // On iPhone Duo's inner display in landscape, book mode decides the spread.
   const duoOwnsSpread = useDuoPose() === 'inner-landscape';
   const duoBookMode = useReaderStore(
     (s) => s.viewStates[bookKey]?.viewSettings?.duoBookMode ?? true,
   );
-  const shownSpreadMode = duoOwnsSpread ? (duoBookMode ? 'auto' : 'none') : spreadMode;
+  const ownSpreadMode = duoOwnsSpread ? (duoBookMode ? 'auto' : 'none') : spreadMode;
+  // Panel View reads one page at a time.
+  const shownSpreadMode = viewSettings!.panelView ? 'none' : ownSpreadMode;
   const chooseSpreadMode = (mode: 'auto' | 'none') => {
     if (duoOwnsSpread) {
       saveViewSettings(envConfig, bookKey, 'duoBookMode', mode === 'auto', false, false);
@@ -108,7 +130,16 @@ const ViewMenu: React.FC<ViewMenuProps> = ({
     setContrast((prev) => Math.min(prev + CONTRAST_STEP, MAX_CONTRAST));
   const decreaseContrast = () =>
     setContrast((prev) => Math.max(prev - CONTRAST_STEP, MIN_CONTRAST));
-  const resetContrast = () => setContrast(100);
+  // Tapping the contrast compares the page with its original: 100% and back (#9248).
+  const { lastContrast } = viewSettings;
+  const toggleContrast = () => {
+    if (contrast === 100) {
+      setContrast(lastContrast ?? 100);
+    } else {
+      viewSettings.lastContrast = contrast;
+      setContrast(100);
+    }
+  };
   const toggleScrolledMode = () => setScrolledMode(!isScrolledMode);
   const toggleWebtoonMode = () => setWebtoonMode(!webtoonMode);
   const toggleLockHorizontalPan = () => setLockHorizontalPan(!lockHorizontalPan);
@@ -154,6 +185,14 @@ const ViewMenu: React.FC<ViewMenuProps> = ({
   );
   // Every provider the user actually selected, not just Readest Cloud (#5910).
   const syncStatus = useCloudSyncStatus(nativeLastSyncTime, bookKey);
+  // Its row is often the widest and can wrap, so the menu would shrink at "Syncing…": the row
+  // keeps the largest size it has had, up to what a menu on this screen has room for.
+  const syncRowRef = useRef<HTMLDivElement>(null);
+  const [syncRowSize, setSyncRowSize] = useState<React.CSSProperties>();
+  useLayoutEffect(() => {
+    const { offsetWidth, offsetHeight } = syncRowRef.current!;
+    setSyncRowSize({ minWidth: `min(${offsetWidth}px, 100vw - 52px)`, minHeight: offsetHeight });
+  }, [syncStatus.label]);
 
   const handleSync = () => {
     // Only Readest Cloud needs an account. With a third-party backend
@@ -169,6 +208,7 @@ const ViewMenu: React.FC<ViewMenuProps> = ({
     // and useHardcoverSync listen for — so for a third-party-only user the row
     // did nothing at all.
     eventDispatcher.dispatch('sync-book-progress', { bookKey });
+    eventDispatcher.dispatch('sync-book-notes', { bookKey });
     eventDispatcher.dispatch('flush-notion-sync', { bookKey });
     eventDispatcher.dispatch('flush-obsidian-sync', { bookKey });
     eventDispatcher.dispatch('push-file-sync', { bookKey });
@@ -209,6 +249,11 @@ const ViewMenu: React.FC<ViewMenuProps> = ({
   const toggleAutoScroll = () => {
     setIsDropdownOpen?.(false);
     eventDispatcher.dispatch('autoscroll-toggle', { bookKey });
+  };
+
+  const openPDFCrop = () => {
+    setIsDropdownOpen?.(false);
+    eventDispatcher.dispatch('open-pdf-crop', { bookKey });
   };
 
   const handleShare = () => {
@@ -279,6 +324,11 @@ const ViewMenu: React.FC<ViewMenuProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [lockHorizontalPan]);
 
+  // A resize changes a manual zoom's level (#8379): an open menu follows it.
+  useEffect(() => {
+    setZoomLevel(viewSettings.zoomLevel!);
+  }, [viewSettings.zoomLevel]);
+
   useEffect(() => {
     if (zoomLevel === viewSettings.zoomLevel) return;
     saveViewSettings(envConfig, bookKey, 'zoomLevel', zoomLevel, true, true);
@@ -308,6 +358,13 @@ const ViewMenu: React.FC<ViewMenuProps> = ({
     saveViewSettings(envConfig, bookKey, 'zoomMode', zoomMode, true, false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [zoomMode]);
+
+  useEffect(() => {
+    if (scrolledZoomMode === viewSettings.scrolledZoomMode) return;
+    getView(bookKey)?.renderer.setAttribute('scroll-zoom', scrolledZoomMode);
+    saveViewSettings(envConfig, bookKey, 'scrolledZoomMode', scrolledZoomMode, true, false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [scrolledZoomMode]);
 
   useEffect(() => {
     if (spreadMode === viewSettings.spreadMode) return;
@@ -393,7 +450,7 @@ const ViewMenu: React.FC<ViewMenuProps> = ({
           </div>
 
           <div
-            title={_('Contrast')}
+            title={_('Contrast', { context: 'control' })}
             className={clsx('mt-2 flex items-center justify-between rounded-md')}
           >
             <button
@@ -407,11 +464,15 @@ const ViewMenu: React.FC<ViewMenuProps> = ({
               <MdRemove />
             </button>
             <button
-              title={_('Reset Contrast')}
+              title={
+                contrast === 100 && lastContrast
+                  ? `${_('Contrast', { context: 'control' })} ${lastContrast}%`
+                  : _('Reset Contrast')
+              }
               className={clsx(
                 'hover:bg-base-300 text-base-content flex h-8 min-h-8 w-[50%] items-center justify-center gap-1 rounded-md p-1 text-center',
               )}
-              onClick={resetContrast}
+              onClick={toggleContrast}
             >
               <MdContrast size={16} />
               {Math.round(contrast)}%
@@ -452,8 +513,10 @@ const ViewMenu: React.FC<ViewMenuProps> = ({
                   chooseSpreadMode('auto');
                   if (isScrolledMode) setScrolledMode(false);
                 }}
+                disabled={viewSettings.panelView}
                 className={clsx(
                   'hover:bg-base-300 text-base-content rounded-full p-2',
+                  viewSettings.panelView && 'btn-disabled text-gray-400',
                   !isScrolledMode && shownSpreadMode === 'auto' && 'bg-base-300/75',
                 )}
               >
@@ -488,24 +551,40 @@ const ViewMenu: React.FC<ViewMenuProps> = ({
               <div className='bg-base-300 mx-2 h-6 w-[1px]' />
               <button
                 title={_('Fit Page')}
-                onClick={setZoomMode.bind(null, 'fit-page')}
+                onClick={() => chooseZoomMode('fit-page')}
+                disabled={!hasFit}
                 className={clsx(
                   'hover:bg-base-300 text-base-content rounded-full p-2',
-                  zoomMode === 'fit-page' && 'bg-base-300/75',
+                  !hasFit && 'btn-disabled text-gray-400',
+                  shownZoomMode === 'fit-page' && 'bg-base-300/75',
                 )}
               >
                 <IoMdExpand />
               </button>
               <button
                 title={_('Fit Width')}
-                onClick={setZoomMode.bind(null, 'fit-width')}
+                onClick={() => chooseZoomMode('fit-width')}
+                disabled={!hasFit}
                 className={clsx(
                   'hover:bg-base-300 text-base-content rounded-full p-2',
-                  zoomMode === 'fit-width' && 'bg-base-300/75',
+                  !hasFit && 'btn-disabled text-gray-400',
+                  shownZoomMode === 'fit-width' && 'bg-base-300/75',
                 )}
               >
                 <TbArrowAutofitWidth />
               </button>
+              {!isScrolledMode && (
+                <button
+                  title={_('Fit Height')}
+                  onClick={() => chooseZoomMode('fit-height')}
+                  className={clsx(
+                    'hover:bg-base-300 text-base-content rounded-full p-2',
+                    shownZoomMode === 'fit-height' && 'bg-base-300/75',
+                  )}
+                >
+                  <TbArrowAutofitHeight />
+                </button>
+              )}
             </div>
 
             <MenuItem
@@ -561,7 +640,73 @@ const ViewMenu: React.FC<ViewMenuProps> = ({
       <hr aria-hidden='true' className='border-base-300 my-1' />
 
       {bookData.isFixedLayout ? (
-        <MenuItem label={_('Webtoon Mode')} toggled={webtoonMode} onClick={toggleWebtoonMode} />
+        <>
+          {(bookData.book?.format === 'CBZ' || bookData.book?.format === 'PDF') &&
+            !(isScrolledMode && scrolledDirection === 'horizontal') && (
+              <MenuItem
+                label={_('Split Wide Pages')}
+                buttonClass='min-h-11'
+                toggled={viewSettings.splitWidePages}
+                onClick={() => {
+                  const split = !viewSettings.splitWidePages;
+                  saveViewSettings(envConfig, bookKey, 'splitWidePages', split, true, false);
+                }}
+              />
+            )}
+          {bookData.book?.format === 'CBZ' && !isScrolledMode && (
+            <MenuItem
+              label={_('Panel View')}
+              buttonClass='min-h-11'
+              toggled={viewSettings.panelView}
+              onClick={() =>
+                saveViewSettings(
+                  envConfig,
+                  bookKey,
+                  'panelView',
+                  !viewSettings.panelView,
+                  true,
+                  false,
+                )
+              }
+            />
+          )}
+          <MenuItem label={_('Webtoon Mode')} toggled={webtoonMode} onClick={toggleWebtoonMode} />
+          {(bookData.book?.format === 'CBZ' || bookData.book?.format === 'PDF') && (
+            <MenuItem
+              label={_('Trim White Margins')}
+              buttonClass='min-h-11'
+              toggled={!!viewSettings[trimKey]}
+              onClick={() => {
+                const trim = !viewSettings[trimKey];
+                saveViewSettings(envConfig, bookKey, trimKey, trim, true, false);
+              }}
+              siblings={
+                pdfCrop && (
+                  <button
+                    type='button'
+                    aria-label={_('Edit Crop Area')}
+                    title={_('Edit Crop Area')}
+                    className={clsx(
+                      'hover:bg-base-300 text-base-content/70 eink:text-base-content mx-1 flex min-h-11 min-w-11 items-center justify-center rounded-md px-2',
+                      pdfCrop.enabled && 'bg-base-300/75',
+                    )}
+                    onClick={openPDFCrop}
+                  >
+                    <MdCrop size={16} />
+                  </button>
+                )
+              }
+            />
+          )}
+          {/* A PDF's text layer reads like any book's text (#8182). */}
+          {bookData.book?.format === 'PDF' && (
+            <MenuItem
+              label={_('Speed Reading Mode')}
+              shortcut='Shift+V'
+              onClick={handleStartRSVP}
+            />
+          )}
+        </>
       ) : (
         <>
           <MenuItem
@@ -576,40 +721,40 @@ const ViewMenu: React.FC<ViewMenuProps> = ({
 
       <hr aria-hidden='true' className='border-base-300 my-1' />
 
-      <MenuItem
-        label={syncStatus.label}
-        description={
-          // Which provider the status belongs to. Only worth saying when a
-          // third-party backend is in play — with Readest Cloud alone the row
-          // means what it always meant.
-          syncStatus.providers.length > 1
-            ? // Several names in full would overrun the row; show a count.
-              // `count` (not a plain var) so i18next applies each locale's
-              // plural rule.
-              _('Synced via {{count}} providers', { count: syncStatus.providers.length })
-            : syncStatus.providers[0] && syncStatus.providers[0].kind !== 'readest'
-              ? _('Synced via {{provider}}', { provider: syncStatus.providers[0].name })
-              : undefined
-        }
-        Icon={syncStatus.needsSignIn || syncStatus.failed ? MdSyncProblem : MdSync}
-        iconClassName={
-          syncStatus.syncing || (user && viewState?.syncing) ? 'animate-reverse-spin' : ''
-        }
-        onClick={handleSync}
-        siblings={
-          <button
-            aria-label={_('Sync Info')}
-            title={_('Sync Info')}
-            className='hover:bg-base-300 text-base-content/70 mx-1 rounded-md px-2'
-            onClick={() => {
-              setIsDropdownOpen?.(false);
-              onShowMetaHashDialog?.();
-            }}
-          >
-            <MdInfoOutline size={16} />
-          </button>
-        }
-      />
+      <div ref={syncRowRef} style={syncRowSize}>
+        <MenuItem
+          label={syncStatus.label}
+          description={
+            // Which provider the status belongs to. Only worth saying when a
+            // third-party backend is in play — with Readest Cloud alone the row
+            // means what it always meant.
+            syncStatus.providers.length > 1
+              ? // Several names in full would overrun the row; show a count.
+                // `count` (not a plain var) so i18next applies each locale's
+                // plural rule.
+                _('Synced via {{count}} providers', { count: syncStatus.providers.length })
+              : syncStatus.providers[0] && syncStatus.providers[0].kind !== 'readest'
+                ? _('Synced via {{provider}}', { provider: syncStatus.providers[0].name })
+                : undefined
+          }
+          Icon={syncStatus.needsSignIn || syncStatus.failed ? MdSyncProblem : MdSync}
+          iconClassName={syncStatus.syncing ? 'animate-reverse-spin' : ''}
+          onClick={handleSync}
+          siblings={
+            <button
+              aria-label={_('Sync Info')}
+              title={_('Sync Info')}
+              className='hover:bg-base-300 text-base-content/70 mx-1 rounded-md px-2'
+              onClick={() => {
+                setIsDropdownOpen?.(false);
+                onShowMetaHashDialog?.();
+              }}
+            >
+              <MdInfoOutline size={16} />
+            </button>
+          }
+        />
+      </div>
 
       <MenuItem
         label={_('Go to furthest page')}

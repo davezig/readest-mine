@@ -34,7 +34,7 @@ webdriver = ["tauri-plugin-webdriver"]
 devtools = ["tauri/devtools", "tauri-runtime-cef?/devtools"]
 
 [build-dependencies]
-tauri-build = { version = "2", features = [] }
+tauri-build = { version = "2", features = ["codegen"] }
 
 [dependencies]
 serde_json = "1.0"
@@ -54,6 +54,12 @@ read-progress-stream = "1.0.0"
 reqwest = { version = "0.12", default-features = false, features = [
   "json",
   "stream",
+] }
+# Only selects the crypto provider: reqwest's default, ring, has no post-quantum
+# key exchange (see install_tls_provider in src/lib.rs).
+rustls = { version = "0.23", default-features = false, features = [
+  "aws_lc_rs",
+  "prefer-post-quantum",
 ] }
 # `default-features = false` so the Linux CEF build (`pnpm tauri`) can pick
 # the webview runtime: tauri's defaults are spelled out here and `wry` (with
@@ -97,25 +103,27 @@ tauri-plugin-turso = { path = "./plugins/tauri-plugin-turso" }
 tauri-plugin-webdriver = { version = "0.2", optional = true }
 
 # LocalSend protocol v2.2 (discovery + HTTPS transfer). Upstream's own
-# protocol core, pinned by rev; `discovery` pulls `http`+`crypto`+`multicast`,
-# WebRTC/v3 stays off.
+# protocol core, pinned by rev (v1.19.0 plus localsend/localsend#3784, which
+# makes SO_REUSEPORT best-effort for old e-reader kernels); `discovery` pulls
+# `http`+`crypto`+`multicast`, WebRTC/v3 stays off.
 #
-# Sourced from our fork, which only adds `update = none` to upstream's flutter
-# submodule. Cargo updates every submodule of a git dependency, so upstream
-# pulls the whole Flutter SDK (552 MB checked out) and blows past MAX_PATH on
-# Windows. The fork's `readest` branch tracks the same upstream rev
-# (ff2995c9523c5fae407f7d444d0986b2c6ae568e); rebase it when bumping.
-localsend = { git = "https://github.com/readest/localsend", rev = "1609ca7cd5689e10cc4703e7ce178513e5d95b11", default-features = false, features = ["discovery"] }
+# Cargo also checks out upstream's only submodule, the Flutter SDK (~600 MB),
+# whose paths pass 260 characters: Windows needs
+# `git config --global core.longpaths true`, as nightly and release CI set.
+localsend = { git = "https://github.com/localsend/localsend", rev = "7360699ae3799bd3d0cbb623bca1030b6a5de9e5", default-features = false, features = ["discovery"] }
 uuid = { version = "1", features = ["v4"] }
 pem = "4"
 anyhow = "1"
 bytes = "1"
+# The on-device NeuTTS voices (src/neutts.rs): loads the engine, after checking
+# that a downloaded one is the expected file.
+libloading = "0.8"
+sha2 = "0.10"
 # Loopback media proxy (media_proxy.rs). All three already ship inside reqwest;
 # `server` just turns on hyper's serving half.
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
-tokio-stream = "0.1"
 if-addrs = "0.15"
 
 # Native EPUB import path (Q1): zip + quick-xml + md5.
@@ -158,6 +166,10 @@ mobi = "0.8"
 pdf = { version = "0.10", default-features = false }
 memmap2 = "0.9"
 flate2 = "1"
+
+# Cuts a font down to the characters of its own name for the font menus
+# (font_preview.rs).
+allsorts = { version = "0.17", default-features = false, features = ["flate2_rust"] }
 
 # Crash/error reporting. `tauri-plugin-sentry` injects @sentry/browser into
 # every webview and routes browser + Rust panic events through one client.
@@ -220,11 +232,23 @@ tauri-plugin-dialog = "2"
 [target.'cfg(any(target_os = "macos", windows, target_os = "linux"))'.dependencies]
 tauri-plugin-cli = "2"
 tauri-plugin-single-instance = "2"
-tauri-plugin-updater = "2"
+# Without the default `zip` feature: it only unpacks Tauri v1 update bundles, and
+# ours are plain installers. It brings in a vulnerable zip 4 on Windows.
+tauri-plugin-updater = { version = "2", default-features = false, features = ["rustls-tls"] }
 tauri-plugin-window-state = "2"
 discord-rich-presence = "1.0.0"
 
+[target.'cfg(any(target_os = "macos", windows))'.dependencies]
+# Only turns on system proxies for the updater, whose own `system-proxy` feature
+# (a default) can't be named: its `feat/cef` fork (.cargo/cef.toml) lacks it.
+updater-reqwest = { package = "reqwest", version = "0.13", default-features = false, features = [
+  "system-proxy",
+] }
+
 [target.'cfg(windows)'.dependencies]
+# The notification area icon (src/windows/tray.rs). Windows only, so Linux
+# builds don't link libappindicator.
+tauri = { version = "2", default-features = false, features = ["tray-icon"] }
 # Registry reads for the default-browser lookup in the cold-browser
 # OAuth-redirect fallback (see src/spawn_fresh_browser.rs) and the OS build
 # check behind the Windows 10 shadow workaround (see src/lib.rs).
@@ -233,7 +257,19 @@ winreg = "0.52"
 # saved geometry is restored (see restore_main_window_state in src/lib.rs).
 windows = { version = "0.61", features = [
     "Win32_Foundation",
+    # Paths for the NeuTTS engine (src/neutts.rs).
+    "Win32_Globalization",
+    "Win32_Storage_FileSystem",
     "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(target_os = "ios")'.dependencies]
+# Keeps the downloaded voices out of the iCloud backup (src/neutts.rs).
+objc2-foundation = { version = "0.3", features = [
+  "NSError",
+  "NSString",
+  "NSURL",
+  "NSValue",
 ] }
 
 [target.'cfg(target_os = "android")'.dependencies]

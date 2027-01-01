@@ -1,3 +1,4 @@
+// @vitest-environment happy-dom
 import { describe, expect, test, vi, beforeEach, afterEach, beforeAll } from 'vitest';
 import { render, fireEvent, cleanup, act } from '@testing-library/react';
 
@@ -8,6 +9,8 @@ import { FoliateView } from '@/types/view';
 vi.mock('@/hooks/useTranslation', () => ({
   useTranslation: () => (s: string) => s,
 }));
+
+vi.mock('@/context/EnvContext', () => ({ useEnv: () => ({ appService: null }) }));
 
 vi.mock('@/store/themeStore', () => ({
   useThemeStore: () => ({

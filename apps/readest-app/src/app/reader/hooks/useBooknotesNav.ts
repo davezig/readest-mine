@@ -12,8 +12,11 @@ import { TOCItem } from '@/libs/document';
 export function useBooknotesNav(bookKey: string, toc: TOCItem[]) {
   const getView = useReaderStore((s) => s.getView);
   const getConfig = useBookDataStore((s) => s.getConfig);
+  const setConfig = useBookDataStore((s) => s.setConfig);
   const {
     setSideBarVisible,
+    setSideBarBookKey,
+    setSearchBarVisible,
     getBooknotesNavState,
     setActiveBooknoteType,
     setBooknoteResults,
@@ -92,7 +95,7 @@ export function useBooknotesNav(bookKey: string, toc: TOCItem[]) {
       const note = sortedBooknotes[index];
       if (note) {
         setBooknoteIndex(bookKey, index);
-        getView(bookKey)?.goTo(note.cfi, { focus: true, step: true });
+        getView(bookKey)?.goTo(note.cfi, { focus: true, step: 'booknotes' });
       }
     },
     [bookKey, sortedBooknotes, setBooknoteIndex, getView],
@@ -111,15 +114,33 @@ export function useBooknotesNav(bookKey: string, toc: TOCItem[]) {
 
       // Navigate to first booknote
       if (sorted.length > 0) {
-        getView(bookKey)?.goTo(sorted[0]!.cfi, { focus: true, step: true });
+        getView(bookKey)?.goTo(sorted[0]!.cfi, { focus: true, step: 'booknotes' });
       }
     },
     [allBooknotes, bookKey, setActiveBooknoteType, setBooknoteResults, setBooknoteIndex, getView],
   );
 
   const handleShowResults = useCallback(() => {
+    const isBookmarks = activeBooknoteType === 'bookmark';
+    const viewSettings = getConfig(bookKey)?.viewSettings;
+    if (viewSettings) {
+      const sideBarTab = isBookmarks ? 'bookmarks' : 'annotations';
+      setConfig(bookKey, { viewSettings: { ...viewSettings, sideBarTab } });
+    }
+    // Search results would show in place of the bookmarks. The annotations tab
+    // has a search of its own, which narrows the list this bar pages through.
+    if (isBookmarks) setSearchBarVisible(false);
+    setSideBarBookKey(bookKey);
     setSideBarVisible(true);
-  }, [setSideBarVisible]);
+  }, [
+    bookKey,
+    activeBooknoteType,
+    getConfig,
+    setConfig,
+    setSearchBarVisible,
+    setSideBarBookKey,
+    setSideBarVisible,
+  ]);
 
   const handleClose = useCallback(() => {
     clearBooknotesNav(bookKey);

@@ -49,6 +49,8 @@ export interface TransferItem {
   completedAt?: number;
   priority: number; // Lower = higher priority
   isBackground: boolean;
+  /** Nobody asked for it (Keep next unread): it waits while on mobile data. */
+  isAutomatic?: boolean;
 }
 
 interface TransferState {
@@ -68,6 +70,7 @@ interface TransferState {
     type: TransferType,
     priority?: number,
     isBackground?: boolean,
+    isAutomatic?: boolean,
   ) => string;
   addReplicaTransfer: (
     replicaKind: string,
@@ -84,6 +87,8 @@ interface TransferState {
   ) => string;
   addFileTransfer: (provider: CloudSyncProviderKind, path: string, type: TransferType) => string;
   setTransferProvider: (transferId: string, provider: CloudSyncProviderKind) => void;
+  /** Make an automatic download one the reader asked for. */
+  clearAutomatic: (transferId: string) => void;
   removeTransfer: (transferId: string) => void;
   updateTransferProgress: (
     transferId: string,
@@ -149,6 +154,13 @@ const generateTransferId = (): string => {
 export const isFailedLikeTransfer = (t: TransferItem): boolean =>
   t.status === 'failed' || (t.status === 'cancelled' && t.cancelReason !== 'policy');
 
+const isSameTransfer = (a: TransferItem, b: TransferItem): boolean => {
+  if (a.kind !== b.kind || a.type !== b.type) return false;
+  if (a.kind === 'book') return a.bookHash === b.bookHash;
+  if (a.kind === 'file') return a.provider === b.provider && a.filePath === b.filePath;
+  return a.replicaKind === b.replicaKind && a.replicaId === b.replicaId;
+};
+
 /**
  * Per-book download progress for the covers' transfer overlay, keyed by book
  * hash. Derived on read rather than mirrored into a second state: the queue
@@ -179,6 +191,20 @@ export const selectActiveBookDownloadProgress = (
   return progress;
 };
 
+// One book's entry of the map above. Every card on the shelf asks on each store
+// write, so the map is derived once per `transfers` object, not once per card.
+let progressOf: { transfers: Record<string, TransferItem>; map: Record<string, number> } | null =
+  null;
+export const selectBookDownloadProgress = (
+  transfers: Record<string, TransferItem>,
+  bookHash: string,
+): number | null => {
+  if (progressOf?.transfers !== transfers) {
+    progressOf = { transfers, map: selectActiveBookDownloadProgress(transfers) };
+  }
+  return progressOf.map[bookHash] ?? null;
+};
+
 export const useTransferStore = create<TransferState>((set, get) => ({
   transfers: {},
   isQueuePaused: false,
@@ -188,7 +214,7 @@ export const useTransferStore = create<TransferState>((set, get) => ({
 
   setIsTransferQueueOpen: (isOpen) => set({ isTransferQueueOpen: isOpen }),
 
-  addTransfer: (bookHash, bookTitle, type, priority = 10, isBackground = false) => {
+  addTransfer: (bookHash, bookTitle, type, priority = 10, isBackground = false, isAutomatic) => {
     const id = generateTransferId();
     const transfer: TransferItem = {
       id,
@@ -206,6 +232,7 @@ export const useTransferStore = create<TransferState>((set, get) => ({
       createdAt: Date.now(),
       priority,
       isBackground,
+      isAutomatic,
     };
 
     set((state) => ({
@@ -347,7 +374,7 @@ export const useTransferStore = create<TransferState>((set, get) => ({
         updates.cancelReason = cancelReason ?? transfer.cancelReason ?? 'user';
       }
 
-      if (status === 'in_progress' && !transfer.startedAt) {
+      if (status === 'in_progress' && transfer.status !== 'in_progress') {
         updates.startedAt = Date.now();
       }
 
@@ -355,12 +382,29 @@ export const useTransferStore = create<TransferState>((set, get) => ({
         updates.completedAt = Date.now();
       }
 
-      return {
-        transfers: {
-          ...state.transfers,
-          [transferId]: { ...transfer, ...updates },
-        },
-      };
+      const transfers = { ...state.transfers, [transferId]: { ...transfer, ...updates } };
+      if (status === 'completed') {
+        // Done now: its earlier tries that failed need nothing more.
+        for (const entry of Object.values(transfers)) {
+          if (
+            isFailedLikeTransfer(entry) &&
+            isSameTransfer(entry, transfer) &&
+            (entry.startedAt ?? 0) <= (transfer.startedAt ?? 0)
+          ) {
+            delete transfers[entry.id];
+          }
+        }
+      }
+      return { transfers };
+    });
+  },
+
+  clearAutomatic: (transferId) => {
+    set((state) => {
+      const transfer = state.transfers[transferId];
+      if (!transfer) return state;
+      const asked = { ...transfer, isAutomatic: undefined };
+      return { transfers: { ...state.transfers, [transferId]: asked } };
     });
   },
 
@@ -384,6 +428,7 @@ export const useTransferStore = create<TransferState>((set, get) => ({
             transferSpeed: 0,
             error: undefined,
             cancelReason: undefined,
+            isAutomatic: undefined,
             startedAt: undefined,
             completedAt: undefined,
           },

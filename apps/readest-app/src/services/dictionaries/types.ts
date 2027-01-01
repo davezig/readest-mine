@@ -82,6 +82,12 @@ export interface DictionaryProvider {
   init?(): Promise<void>;
   /** Look up a word; populate `ctx.container`; return outcome. */
   lookup(word: string, ctx: DictionaryLookupContext): Promise<DictionaryLookupOutcome>;
+  /**
+   * Headwords around where `word` is, or would be, in the index: for suggestions
+   * when no dictionary has it, and in their order for the entries before and after
+   * it (#9701). Only dictionaries with an index of their own have it.
+   */
+  headwordsNear?(word: string): Promise<string[]>;
   /** Release object URLs / caches. Called when the provider is removed or replaced. */
   dispose?(): void;
 }
@@ -254,6 +260,10 @@ export interface DictionarySettings {
    * (#5544). Unset or stale ids fall back to the first available one.
    */
   contextTranslatorId?: string;
+  /** X-Ray's service. Unset or stale ids ask the context dictionary's. */
+  xrayTranslatorId?: string;
+  /** The service that finds who says each quote. Unset or stale ids ask X-Ray's. */
+  speakerTranslatorId?: string;
   /** 'default', 'custom', or the id of a saved Custom Translator prompt. */
   contextPromptId?: string;
   contextSystemPrompt?: string;
@@ -261,6 +271,12 @@ export interface DictionarySettings {
   contextMaxOutputTokens?: number;
   /** Read on into the X-Ray while reading. Off by default: it spends the user's tokens. */
   xrayAutoUpdate?: boolean;
+  /** Let X-Ray send a failed request to another enabled AI service. */
+  xrayFallback?: boolean;
+  /** X-Ray's output cap, apart from the dictionary's. Zero means the provider's default. */
+  xrayMaxOutputTokens?: number;
+  /** Underline the names the X-Ray knows in the text; a tap opens their X-Ray (#8015). */
+  xrayInline?: boolean;
 }
 
 /** Stable ids for the built-in providers. */

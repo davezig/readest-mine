@@ -5,6 +5,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import HeaderBar from '@/app/reader/components/HeaderBar';
 import { eventDispatcher } from '@/utils/event';
+import { createHoverView } from '@/__tests__/helpers/hover-view';
+
+// A store hook called with a selector, or without one for the whole state.
+const { storeHook } = vi.hoisted(() => ({
+  storeHook:
+    <T extends object>(state: () => T) =>
+    (select?: (s: T) => unknown) =>
+      select ? select(state()) : state(),
+}));
 
 // jsdom ships no ResizeObserver, and HeaderBar constructs one to track its own
 // width. Same stub pattern as popup-resting-triangle.test.
@@ -25,9 +34,9 @@ vi.mock('@/context/EnvContext', () => ({
 }));
 
 vi.mock('@/store/settingsStore', () => ({
-  useSettingsStore: () => ({
+  useSettingsStore: storeHook(() => ({
     settings: { globalReadSettings: { highlightStyle: 'highlight', highlightStyles: {} } },
-  }),
+  })),
 }));
 let isIPhoneDuo = false;
 vi.mock('@/store/themeStore', () => ({
@@ -39,17 +48,21 @@ vi.mock('@/store/themeStore', () => ({
   }),
 }));
 vi.mock('@/store/sidebarStore', () => ({
-  useSidebarStore: () => ({ isSideBarVisible: false, getIsSideBarVisible: () => false }),
+  useSidebarStore: storeHook(() => ({ isSideBarVisible: false, getIsSideBarVisible: () => false })),
 }));
 const setHoveredBookKey = vi.hoisted(() => vi.fn());
+let enableAnnotationQuickActions = false;
+let showInstantDrawButton = true;
+let view: ReturnType<typeof createHoverView> | null = null;
 vi.mock('@/store/readerStore', () => ({
-  useReaderStore: () => ({
+  useReaderStore: storeHook(() => ({
+    viewStates: {},
     bookKeys: ['book-1'],
     hoveredBookKey: 'book-1',
-    getView: () => null,
-    getViewSettings: () => ({ enableAnnotationQuickActions: false }),
+    getView: () => view,
+    getViewSettings: () => ({ enableAnnotationQuickActions, showInstantDrawButton }),
     setHoveredBookKey,
-  }),
+  })),
 }));
 let currentBookData: {
   book?: { title: string; metadata?: { series?: string; seriesIndex?: number } };
@@ -80,12 +93,22 @@ vi.mock('@/app/reader/components/SidebarToggler', () => ({
   default: () => <button type='button'>sidebar-toggler</button>,
 }));
 vi.mock('@/app/reader/components/BookmarkToggler', () => ({ default: () => null }));
-vi.mock('@/app/reader/components/NotebookToggler', () => ({ default: () => null }));
-vi.mock('@/app/reader/components/TranslationToggler', () => ({ default: () => null }));
+vi.mock('@/app/reader/components/NotebookToggler', () => ({
+  default: () => <button type='button'>notebook-toggler</button>,
+}));
+vi.mock('@/app/reader/components/TranslationToggler', () => ({
+  default: () => <button type='button'>translation-toggler</button>,
+}));
+vi.mock('@/app/reader/components/AppearanceToggler', () => ({
+  default: ({ hasFooterPanels }: { hasFooterPanels: boolean }) =>
+    hasFooterPanels ? null : <button type='button'>appearance-toggler</button>,
+}));
 vi.mock('@/app/reader/components/ViewMenu', () => ({ default: () => null }));
 vi.mock('@/app/reader/components/SyncInfoDialog', () => ({ default: () => null }));
 vi.mock('@/components/WindowButtons', () => ({ default: () => null }));
-vi.mock('@/components/Dropdown', () => ({ default: () => null }));
+vi.mock('@/components/Dropdown', () => ({
+  default: ({ label }: { label: string }) => <div data-dropdown={label} />,
+}));
 vi.mock('@/components/ModalPortal', () => ({ default: () => null }));
 
 const setViewport = (width: number, height: number) => {
@@ -121,6 +144,9 @@ afterEach(() => {
   setHoveredBookKey.mockReset();
   currentBookData = null;
   isIPhoneDuo = false;
+  enableAnnotationQuickActions = false;
+  showInstantDrawButton = true;
+  view = null;
 });
 
 it('starts Instant Draw directly from the toolbar when Quick Actions are disabled', () => {
@@ -133,6 +159,54 @@ it('starts Instant Draw directly from the toolbar when Quick Actions are disable
   } finally {
     dispatch.mockRestore();
   }
+});
+
+it('leaves Instant Draw out of the toolbar when it is turned off on this device (#8675)', () => {
+  showInstantDrawButton = false;
+  setViewport(834, 1194);
+  renderHeader();
+  expect(screen.queryByRole('button', { name: 'Instant Draw' })).toBeNull();
+});
+
+describe('HeaderBar button order (#8044)', () => {
+  const controls = (group: Element | null) =>
+    [...group!.querySelectorAll('button, [data-dropdown]')].map(
+      (el) => el.getAttribute('data-dropdown') ?? el.getAttribute('aria-label') ?? el.textContent,
+    );
+
+  it('puts Instant Draw next to the Quick Action button and Translate next to Notebook', () => {
+    enableAnnotationQuickActions = true;
+    setViewport(1194, 834);
+    const { container } = renderHeader();
+
+    expect(controls(container.querySelector('.header-tools-start')).slice(-2)).toEqual([
+      'Instant Draw',
+      'Enable Quick Action on Selection',
+    ]);
+    expect(controls(container.querySelector('.header-tools-end'))).toEqual([
+      'appearance-toggler',
+      'translation-toggler',
+      'notebook-toggler',
+      'View Options',
+    ]);
+  });
+});
+
+// The footer's Color and Font & Layout panels are there instead (#5296).
+describe('HeaderBar Appearance button', () => {
+  it.each([
+    ['a phone', 390, 844, true, false],
+    ['a tablet held upright', 834, 1194, true, false],
+    ['a narrow desktop window', 600, 900, false, false],
+    ['a tablet on its side', 1194, 834, true, true],
+    ['a phone on its side', 844, 390, true, true],
+    ['a desktop window', 1280, 800, false, true],
+  ])('on %s', (_name, width, height, isMobile, isShown) => {
+    useEnvMock.mockReturnValue({ envConfig: {}, appService: { isMobile } });
+    setViewport(width, height);
+    renderHeader();
+    expect(!!screen.queryByText('appearance-toggler')).toBe(isShown);
+  });
 });
 
 describe('HeaderBar sidebar toggle', () => {
@@ -177,7 +251,7 @@ describe('HeaderBar font button', () => {
 });
 
 describe('HeaderBar mobile toolbar stability', () => {
-  it('reserves room for the bookmark and translation touch halos inside the scroller', () => {
+  it('reserves room for the bookmark and Instant Draw touch halos inside the scroller', () => {
     setViewport(392, 872);
     const { container } = renderHeader();
     const scroller = container.querySelector('.header-tools-start > .no-scrollbar');
@@ -262,6 +336,16 @@ describe('HeaderBar hover strip (#6999)', () => {
     fireEvent.mouseLeave(hoverStrip(container), { clientX: 700, clientY: 0 });
     fireEvent.mouseLeave(screen.getByRole('banner'), { clientX: 700, clientY: 0 });
     expect(setHoveredBookKey).not.toHaveBeenCalledWith('');
+  });
+
+  it('lets the pointer through to a highlight only while the pointer is on it (#8596)', () => {
+    view = createHoverView(true);
+    const strip = hoverStrip(renderHeader().container);
+    expect(strip.className).toContain('pointer-events-none');
+    act(() => view!.hover(false));
+    expect(strip.className).toContain('pointer-events-auto');
+    act(() => view!.hover(true));
+    expect(strip.className).toContain('pointer-events-none');
   });
 });
 

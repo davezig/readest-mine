@@ -30,6 +30,12 @@ interface SelectionRangeEditorProps {
   onAutoTurn: (cb: () => void) => () => void;
 }
 
+// The end that stays put while the other one is dragged from where it is now.
+const getDragAnchor = (fixed: SectionAnchor, moving: SectionAnchor): SectionAnchor => ({
+  ...fixed,
+  pos: { ...fixed.pos, last: moving.pos.node },
+});
+
 // The outer ends of a (possibly cross-page, #5809) selection as DOM-anchored
 // section positions, so a handle drag keeps the far end in place.
 const boundsOfSelection = (selection: TextSelection): SelectionBounds | null => {
@@ -52,13 +58,11 @@ const boundsOfSelection = (selection: TextSelection): SelectionBounds | null => 
   };
 };
 
-// Drag handles for a plain (not yet annotated) text selection. Used on
-// Android when the native selection handles had to be suppressed because of
-// the Blink hyphen selection-bounds bug (issue #1553), and for fixed-layout
-// pages in scroll mode, where a native handle can't leave its page iframe but
-// these can continue the selection onto the next page (#5809): the DOM
-// selection stays as the visible highlight while these handles replace the
-// native ones for adjusting the range.
+// Drag handles for a plain (not yet annotated) text selection. On Android they
+// replace the native ones, whose touches never reach the page: these can turn
+// the page (#9768), and on fixed-layout pages in scroll mode continue the
+// selection onto the next page (#5809). The DOM selection stays as the visible
+// highlight while they adjust the range.
 const SelectionRangeEditor: React.FC<SelectionRangeEditorProps> = ({
   bookKey,
   isVertical,
@@ -167,7 +171,8 @@ const SelectionRangeEditor: React.FC<SelectionRangeEditorProps> = ({
   }, [onAutoTurn, updateFromDraggedPoint]);
 
   const handleStartDragStart = useCallback(() => {
-    fixedAnchorRef.current = (boundsRef.current ?? boundsOfSelection(selection))?.end ?? null;
+    const bounds = boundsRef.current ?? boundsOfSelection(selection);
+    fixedAnchorRef.current = bounds && getDragAnchor(bounds.end, bounds.start);
     draggingRef.current = 'start';
     setDraggingHandle('start');
     setLoupePoint({ ...startRef.current });
@@ -176,7 +181,8 @@ const SelectionRangeEditor: React.FC<SelectionRangeEditorProps> = ({
   }, [selection, onStartDrag, subscribeAutoTurnReemit]);
 
   const handleEndDragStart = useCallback(() => {
-    fixedAnchorRef.current = (boundsRef.current ?? boundsOfSelection(selection))?.start ?? null;
+    const bounds = boundsRef.current ?? boundsOfSelection(selection);
+    fixedAnchorRef.current = bounds && getDragAnchor(bounds.start, bounds.end);
     draggingRef.current = 'end';
     setDraggingHandle('end');
     setLoupePoint({ ...endRef.current });

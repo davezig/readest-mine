@@ -126,10 +126,11 @@ export default function HardcoverConnectPage() {
             onClick={leave}
             className='btn btn-ghost h-12 min-h-12 w-12 p-0 sm:h-8 sm:min-h-8 sm:w-8'
           >
-            <IoArrowBack className='text-base-content' />
+            <IoArrowBack className='text-base-content rtl:-scale-x-100' />
           </button>
           {appService?.hasWindowBar && (
             <WindowButtons
+              className='[--window-edge-gap:24px]'
               headerRef={headerRef}
               showMinimize={!isTrafficLightVisible}
               showMaximize={!isTrafficLightVisible}

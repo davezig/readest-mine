@@ -12,6 +12,7 @@ import { render, cleanup, screen, fireEvent } from '@testing-library/react';
  */
 
 let currentIsFixedLayout = false;
+let savedPullDown: boolean | undefined;
 
 vi.mock('@/context/EnvContext', () => ({
   useEnv: () => ({ envConfig: {}, appService: { isMobileApp: false } }),
@@ -34,7 +35,11 @@ vi.mock('@/store/readerStore', () => ({
   useReaderStore: () => ({
     getView: () => stubView,
     getViews: () => [],
-    getViewSettings: () => ({ scrolled: false, noContinuousScroll: false }),
+    getViewSettings: () => ({
+      scrolled: false,
+      noContinuousScroll: false,
+      disablePullDownToBookmark: savedPullDown,
+    }),
     recreateViewer: vi.fn(),
   }),
 }));
@@ -64,6 +69,7 @@ vi.mock('@/helpers/settings', () => ({
 
 vi.mock('@/services/environment', () => ({
   isTauriAppPlatform: () => false,
+  getInitializedAppService: () => null,
 }));
 
 vi.mock('@/utils/share', () => ({
@@ -80,7 +86,10 @@ vi.mock('@/components/settings/PageTurnerSettings', () => ({
   default: () => null,
 }));
 
-vi.mock('@/utils/style', () => ({ getStyles: () => '' }));
+vi.mock('@/utils/style', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/utils/style')>()),
+  getStyles: () => '',
+}));
 vi.mock('@/utils/config', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/utils/config')>()),
   getMaxInlineSize: () => 720,
@@ -101,6 +110,7 @@ const scrolledModeSwitch = () =>
 afterEach(() => {
   cleanup();
   currentIsFixedLayout = false;
+  savedPullDown = undefined;
   applyPageTurnAttributes.mockClear();
 });
 
@@ -118,6 +128,7 @@ describe('Settings > Behavior > Scroll', () => {
       false,
       false,
     );
+    savedPullDown = true;
     fireEvent.click(toggle);
     expect(saveViewSettings).toHaveBeenLastCalledWith(
       {},

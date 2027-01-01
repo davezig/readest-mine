@@ -1,16 +1,31 @@
 import { TTSMark } from '@/services/tts/types';
-import { code6392to6391, inferLangFromScript, isSameLang, isValidLang } from './lang';
+import {
+  code6392to6391,
+  inferLangFromScript,
+  isSameLang,
+  isValidLang,
+  speechLangCode,
+} from './lang';
 
 const cleanTextContent = (text: string) =>
   text.replace(/\r\n/g, '  ').replace(/\r/g, ' ').replace(/\n/g, ' ').trimStart();
 
+// SSML is XML: text put into it escapes &, < and > (and quotes), and text read
+// out of it (XMLSerializer writes &amp;, &lt; and &gt;) is unescaped again, so
+// a voice is given `a < b & c`, never `a &lt; b &amp; c`.
+export const escapeXML = (text: string): string =>
+  text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+
+const XML_ESCAPES: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
+export const unescapeXMLText = (text: string) =>
+  text.replace(/&(amp|lt|gt|quot|apos);/g, (_, name: string) => XML_ESCAPES[name]!);
+
 export const genSSML = (lang: string, text: string, voice: string, rate: number) => {
-  const cleanedText = text.replace(/^<break\b[^>]*>/i, '');
   return `
     <speak version="1.0" xml:lang="${lang}">
       <voice name="${voice}">
         <prosody rate="${rate}" >
-            ${cleanedText}
+            ${escapeXML(text)}
         </prosody>
       </voice>
     </speak>
@@ -19,7 +34,7 @@ export const genSSML = (lang: string, text: string, voice: string, rate: number)
 
 export const genSSMLRaw = (text: string) => {
   return `
-    <speak xmlns="http://www.w3.org/2001/10/synthesis" xml:lang="en"><mark name="-1"/>${text}</speak>
+    <speak xmlns="http://www.w3.org/2001/10/synthesis" xml:lang="en"><mark name="-1"/>${escapeXML(text)}</speak>
   `;
 };
 
@@ -85,22 +100,34 @@ export const parseSSMLLang = (ssml: string, primaryLang?: string): string => {
   if (isDefaultEnglish && primaryLang && !isSameLang(lang, primaryLang)) {
     lang = primaryLang.split('-')[0]!.toLowerCase();
   }
-  const textWithoutLangTags = removeLanguageBlocks(ssml, () => false);
-  return inferLangFromScript(textWithoutLangTags, lang);
+  // The text between the tags, for counting only (never rendered). Joined
+  // without a space so a word cut by an inline tag stays one word.
+  const text = removeLanguageBlocks(ssml, () => false)
+    .split(/<[^>]*>/)
+    .join('');
+  return inferLangFromScript(unescapeXMLText(text), lang);
 };
 
-const isValidMark = (mark: string) => {
+const isValidMark = (mark: string, keepPunctuationMarks = false) => {
   const trimmed = mark.trim();
   if (!trimmed || trimmed.length === 0) {
     return false;
   }
-  if (/^[\p{P}\p{S}]+$/u.test(trimmed)) {
+  if (!keepPunctuationMarks && /^[\p{P}\p{S}]+$/u.test(trimmed)) {
     return false;
   }
   return true;
 };
 
-export const parseSSMLMarks = (ssml: string, primaryLang?: string) => {
+export interface ParseSSMLMarksOptions {
+  keepPunctuationMarks?: boolean;
+}
+
+export const parseSSMLMarks = (
+  ssml: string,
+  primaryLang?: string,
+  options?: ParseSSMLMarksOptions,
+) => {
   const defaultLang = parseSSMLLang(ssml, primaryLang) || 'en';
   ssml = ssml.replace(/<speak[^>]*>/i, '').replace(/<\/speak>/i, '');
 
@@ -109,24 +136,40 @@ export const parseSSMLMarks = (ssml: string, primaryLang?: string) => {
 
   let activeMark: string | null = null;
   let currentLang = defaultLang;
+  let currentVoice: string | undefined;
   const langStack: string[] = [];
+
+  // A tag cuts a sentence into fragments. The language comes from all of the
+  // sentence's text in one language scope (the paragraph's own, or one <lang>
+  // block), so a fragment holding only a stray ideograph (between two
+  // <break/>s, say) doesn't get a voice of its own. The text is kept as
+  // written, spaces included, so the words on either side of a tag stay apart.
+  let scope = 0;
+  let scopeCount = 0;
+  const scopeStack: number[] = [];
+  const scopeText = new Map<string, string>();
+  const markScopes: string[] = [];
 
   const tagRegex = /<(\/?)(\w+)([^>]*)>|([^<]+)/g;
 
   let match: RegExpExecArray | null;
   while ((match = tagRegex.exec(ssml)) !== null) {
     if (match[4]) {
-      const rawText = match[4];
+      const rawText = unescapeXMLText(match[4]);
       const text = cleanTextContent(rawText);
-      if (text && activeMark && isValidMark(text)) {
+      const key = `${activeMark}\u0000${scope}`;
+      scopeText.set(key, (scopeText.get(key) ?? '') + rawText);
+      if (text && activeMark && isValidMark(text, options?.keepPunctuationMarks)) {
         const offset = plainText.length;
         plainText += text;
         marks.push({
           offset,
           name: activeMark,
           text,
-          language: inferLangFromScript(text, currentLang) || currentLang,
+          language: currentLang,
+          ...(currentVoice && { voice: currentVoice }),
         });
+        markScopes.push(key);
       } else {
         plainText += cleanTextContent(rawText);
       }
@@ -140,19 +183,30 @@ export const parseSSMLMarks = (ssml: string, primaryLang?: string) => {
         if (nameMatch) {
           activeMark = nameMatch[1]!;
         }
+      } else if (tagName === 'voice') {
+        const voice = isEnd ? undefined : attr?.match(/name="([^"]+)"/)?.[1];
+        currentVoice = voice && decodeURIComponent(voice);
       } else if (tagName === 'lang') {
         if (!isEnd) {
           langStack.push(currentLang);
+          scopeStack.push(scope);
+          scope = ++scopeCount;
           const langMatch = attr?.match(/xml:lang="([^"]+)"/);
           if (langMatch) {
             currentLang = langMatch[1]!;
           }
         } else {
           currentLang = langStack.pop() ?? defaultLang;
+          scope = scopeStack.pop() ?? 0;
         }
       }
     }
   }
+
+  marks.forEach((mark, i) => {
+    const text = scopeText.get(markScopes[i]!)!;
+    mark.language = inferLangFromScript(text, mark.language) || mark.language;
+  });
 
   return { plainText, marks };
 };
@@ -202,13 +256,11 @@ export const filterSSMLWithLang = (
 ): string => {
   const mainLang = parseSSMLLang(ssml, primaryLang);
 
-  // Normalize target language
-  const normalizedTarget = code6392to6391(targetLang.toLowerCase()) || targetLang.toLowerCase();
+  const filterCode = (lang: string) => speechLangCode(code6392to6391(lang.toLowerCase()) || lang);
+  const target = filterCode(targetLang);
+  const matchesTarget = (lang: string) => filterCode(lang) === target;
 
-  const matchesTarget = (lang: string) =>
-    isSameLang(code6392to6391(lang.toLowerCase()) || lang.toLowerCase(), normalizedTarget);
-
-  if (isSameLang(normalizedTarget, mainLang)) {
+  if (speechLangCode(mainLang) === target) {
     return removeLanguageBlocks(ssml, matchesTarget);
   }
 

@@ -21,7 +21,8 @@ const appService = vi.hoisted(
 );
 const invokeMock = vi.hoisted(() => vi.fn());
 
-vi.mock('@/services/environment', () => ({
+vi.mock('@/services/environment', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/services/environment')>()),
   isTauriAppPlatform: () => env.tauri,
   getInitializedAppService: () => appService.value,
 }));
@@ -63,6 +64,12 @@ beforeEach(() => {
 });
 
 describe('invokeSystemDictionary — native dispatch', () => {
+  it('leaves out soft hyphens, which no dictionary has in its words', async () => {
+    await invokeSystemDictionary('hel\u00ADlo ');
+
+    expect(invokeMock).toHaveBeenCalledWith(PLUGIN_CMD, { payload: { word: 'hello' } });
+  });
+
   it('routes iPad (isIOSApp true) to the iOS plugin command', async () => {
     appService.value = flags('ios'); // iPad: isIOSApp despite the desktop UA
 

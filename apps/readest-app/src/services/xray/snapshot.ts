@@ -3,7 +3,7 @@ import type { XRayData, XRayEntity, XRayFact, XRayQuote, XRayRelationship } from
 const keys = new Map<string, string>();
 
 /** A name without the differences that do not tell names apart. */
-const xrayKey = (name: string): string => {
+export const xrayKey = (name: string): string => {
   let key = keys.get(name);
   if (key === undefined) {
     key = name.normalize('NFKC').trim().replace(/\s+/g, ' ').toLocaleLowerCase();
@@ -110,6 +110,7 @@ export class XRay implements XRayData {
     addFacts(entity.facts, more.facts);
     entity.quotes = addQuotes(entity.quotes, more.quotes);
     if (more.description.length > entity.description.length) entity.description = more.description;
+    if (!entity.gender && more.gender) entity.gender = more.gender;
     this.byTypedName.set(typedKey(entity.type, more.name), entity);
     for (const name of names) {
       const typed = typedKey(entity.type, name);

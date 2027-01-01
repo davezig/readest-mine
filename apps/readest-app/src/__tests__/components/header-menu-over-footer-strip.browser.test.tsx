@@ -56,9 +56,12 @@ const viewSettings = {
 vi.mock('@/store/readerStore', () => ({
   useReaderStore: select({
     bookKeys: ['book-1'],
+    viewStates: {},
     hoveredBookKey: 'book-1',
     getView: () => ({
       renderer: { page: 1, pages: 4, getContents: () => [] },
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
       getSectionFractions: () => [],
     }),
     getViewSettings: () => viewSettings,
@@ -71,7 +74,11 @@ vi.mock('@/store/readerProgressStore', () => {
     pageinfo: { current: 2, total: 5 },
     timeinfo: { section: 0, total: 0 },
   } as BookProgress;
-  return { useBookProgress: () => progress, getBookProgress: () => progress };
+  return {
+    useBookProgress: () => progress,
+    getBookProgress: () => progress,
+    usePagePreview: () => null,
+  };
 });
 vi.mock('@/store/bookDataStore', async () => {
   const { bookDataStoreHooks } = await import('@/__tests__/helpers/book-data-store-mock');

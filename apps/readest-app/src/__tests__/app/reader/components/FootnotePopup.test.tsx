@@ -9,10 +9,13 @@
  */
 import { bookDataStoreHooks } from '@/__tests__/helpers/book-data-store-mock';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { act, render, screen, fireEvent } from '@testing-library/react';
+import { act, cleanup, render, screen, fireEvent, waitFor } from '@testing-library/react';
 import type { ReactNode } from 'react';
 import type { BookDoc } from '@/libs/document';
 import { eventDispatcher } from '@/utils/event';
+import { useCustomDictionaryStore } from '@/store/customDictionaryStore';
+
+afterEach(cleanup);
 
 const BOOK_KEY = 'bookid-0';
 
@@ -33,6 +36,12 @@ const hoisted = vi.hoisted(() => ({
   wordLensEnabled: false,
   loadGlossIndex: vi.fn().mockResolvedValue(null),
   vocabulary: { learning: new Map([['spice', 'seasoning']]), mastered: new Set<string>() },
+  appService: { isMobile: false, isIOSApp: false },
+  setSelectionSuppressed: vi.fn(async (_req: { target: string; suppressed: boolean }) => {}),
+  markXRayNames: vi.fn(),
+  xrayNameAt: vi.fn((): Range | null => null),
+  loadedFonts: [] as object[],
+  loadUsedFonts: vi.fn(async (..._args: unknown[]) => {}),
 }));
 
 vi.mock('foliate-js/footnotes.js', () => {
@@ -61,8 +70,29 @@ vi.mock('@/hooks/useResponsiveSize', () => ({
 }));
 
 vi.mock('@/context/EnvContext', () => ({
-  useEnv: () => ({ appService: { isMobile: false } }),
+  useEnv: () => ({ appService: hoisted.appService }),
 }));
+
+vi.mock('@/utils/bridge', () => ({
+  setSelectionSuppressed: hoisted.setSelectionSuppressed,
+}));
+
+vi.mock('@/app/reader/utils/xrayNames', () => ({
+  markXRayNames: hoisted.markXRayNames,
+  xrayNameAt: hoisted.xrayNameAt,
+}));
+
+vi.mock('@/services/xray/xrayService', async () => {
+  const { create } = await import('zustand');
+  return {
+    useXRayStore: create(() => ({ revision: 0 })),
+    isXRayAvailable: () => true,
+    useXRaySpoilerFree: () => true,
+    isXRaySpoilerFree: () => true,
+    forgetShelfXRay: vi.fn(),
+    getBookXRay: async () => ({ entities: [{ name: 'Alice', aliases: ['Miss Alice'] }] }),
+  };
+});
 
 vi.mock('@/services/wordlens/glossPacks', () => ({
   loadGlossIndex: hoisted.loadGlossIndex,
@@ -78,7 +108,7 @@ vi.mock('@/store/vocabularyStore', async () => {
 });
 
 const bookDataState = {
-  booksData: { bookid: { config: { booknotes: [] } } },
+  booksData: { bookid: { book: { primaryLanguage: 'en' }, config: { booknotes: [] } } },
   getBookData: () => ({ book: { primaryLanguage: 'en' } }),
 };
 vi.mock('@/store/bookDataStore', () => ({
@@ -99,6 +129,7 @@ vi.mock('@/store/readerStore', () => ({
       defaultFontSize: 22,
       lineHeight: 1.8,
       fontWeight: 300,
+      textThickness: 4,
       wordLensEnabled: hoisted.wordLensEnabled,
     }),
   }),
@@ -113,7 +144,10 @@ vi.mock('@/store/themeStore', () => ({
 }));
 
 vi.mock('@/store/customFontStore', () => ({
-  useCustomFontStore: () => ({ getLoadedFonts: () => [] }),
+  useCustomFontStore: () => ({
+    getLoadedFonts: () => hoisted.loadedFonts,
+    loadUsedFonts: hoisted.loadUsedFonts,
+  }),
 }));
 
 vi.mock('@/utils/style', () => ({
@@ -123,6 +157,7 @@ vi.mock('@/utils/style', () => ({
   getBaseFontSize: () => 22,
   getFootnoteStyles: () => '',
   getStyles: () => '',
+  getTextStrokeWidth: (textThickness: number) => `${textThickness / 200}em`,
   getThemeCode: () => ({ bg: '#fff', fg: '#000', primary: '#000', palette: {} }),
 }));
 
@@ -199,6 +234,7 @@ const createPopupView = () => {
   };
   renderer.viewSize = 240;
   renderer.setStyles = vi.fn();
+  Object.assign(renderer, { getContents: () => [] });
   Object.defineProperty(view, 'renderer', { value: renderer });
   return view;
 };
@@ -276,6 +312,35 @@ describe('FootnotePopup link hit area', () => {
   });
 });
 
+describe('FootnotePopup fonts', () => {
+  it('shows a note in an imported font that only the note names', async ({ onTestFinished }) => {
+    vi.stubGlobal(
+      'ResizeObserver',
+      class {
+        observe() {}
+        disconnect() {}
+      },
+    );
+    onTestFinished(() => {
+      vi.unstubAllGlobals();
+      hoisted.loadedFonts = [];
+    });
+    const { mountCustomFont } = await import('@/styles/fonts');
+    const font = { id: 'note', name: 'Note', path: 'Note.ttf' };
+    hoisted.loadUsedFonts.mockImplementationOnce(async () => {
+      hoisted.loadedFonts = [font];
+    });
+    await renderPopup();
+    const view = await openFootnotePopup();
+    const doc = document.implementation.createHTMLDocument();
+    await act(async () => {
+      view.dispatchEvent(new CustomEvent('load', { detail: { doc, index: 3 } }));
+    });
+    expect(hoisted.loadUsedFonts.mock.calls[0]![2]).toBe(doc);
+    expect(mountCustomFont).toHaveBeenCalledExactlyOnceWith(doc, font);
+  });
+});
+
 describe('FootnotePopup Word Lens hints', () => {
   beforeEach(() => {
     document.body.replaceChildren();
@@ -315,6 +380,27 @@ describe('FootnotePopup Word Lens hints', () => {
     });
     return doc;
   };
+
+  it('scans footnote vocabulary only with Word Lens on', async ({ onTestFinished }) => {
+    const { useVocabularyStore } = await import('@/store/vocabularyStore');
+    const { default: FootnotePopup } = await import('@/app/reader/components/FootnotePopup');
+    await setVocabulary({ learning: new Map([['tired', 'weary']]), mastered: new Set() });
+    const scans = vi.spyOn(useVocabularyStore.getState(), 'getLearningAndMastered');
+    onTestFinished(() => scans.mockRestore());
+    hoisted.wordLensEnabled = false;
+    const { rerender } = await renderPopup();
+    const view = await openFootnotePopup();
+    const doc = await loadPopupDoc(
+      view,
+      '<p>Alice was beginning to get very tired of sitting by her sister</p>',
+    );
+    expect(scans).not.toHaveBeenCalled();
+
+    hoisted.wordLensEnabled = true;
+    rerender(<FootnotePopup bookKey={BOOK_KEY} bookDoc={{} as BookDoc} />);
+    expect(scans).toHaveBeenCalledWith('en');
+    await waitFor(() => expect(doc.querySelector('.wl-gloss rt')?.textContent).toBe('weary'));
+  });
 
   it('renders existing Word Lens hints in the active footnote without downloading a pack', async () => {
     await renderPopup();
@@ -391,6 +477,87 @@ describe('FootnotePopup Word Lens hints', () => {
     } finally {
       config.booknotes = [];
     }
+  });
+});
+
+// #8227: the names the X-Ray underlines in the book are underlined in a
+// footnote too, and a tap on one opens its X-Ray, as in the book.
+describe('FootnotePopup X-Ray names (#8227)', () => {
+  const setInline = (xrayInline: boolean) =>
+    useCustomDictionaryStore.setState((state) => ({ settings: { ...state.settings, xrayInline } }));
+
+  beforeEach(() => {
+    document.body.replaceChildren();
+    hoisted.handlers.length = 0;
+    hoisted.onLinkClick.current = null;
+    hoisted.markXRayNames.mockReset();
+    hoisted.xrayNameAt.mockReset().mockReturnValue(null);
+    setInline(true);
+    vi.stubGlobal(
+      'ResizeObserver',
+      class {
+        observe() {}
+        disconnect() {}
+      },
+    );
+  });
+
+  afterEach(() => {
+    setInline(false);
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  // `highlighted`: a highlight drawn over the whole note.
+  const loadNote = async (highlighted = false) => {
+    await renderPopup();
+    const view = await openFootnotePopup();
+    const iframe = document.createElement('iframe');
+    document.body.appendChild(iframe);
+    const doc = iframe.contentDocument!;
+    doc.body.innerHTML = '<p>Alice wrote this note.</p>';
+    const overlayer = { hitTest: () => (highlighted ? ['note-1'] : []) };
+    Object.assign((view as unknown as { renderer: object }).renderer, {
+      getContents: () => [{ doc, index: 3, overlayer }],
+    });
+    await act(async () => {
+      view.dispatchEvent(new CustomEvent('load', { detail: { doc, index: 3 } }));
+    });
+    return doc;
+  };
+
+  it('underlines the names the X-Ray knows in the note', async () => {
+    const doc = await loadNote();
+
+    await waitFor(() =>
+      expect(
+        hoisted.markXRayNames.mock.calls.filter(([marked]) => marked === doc).at(-1)?.[1],
+      ).toEqual(['Alice', 'Miss Alice']),
+    );
+  });
+
+  const tapName = (doc: Document) => {
+    const name = doc.createRange();
+    name.setStart(doc.querySelector('p')!.firstChild!, 0);
+    name.setEnd(doc.querySelector('p')!.firstChild!, 5);
+    hoisted.xrayNameAt.mockReturnValue(name);
+    const dispatch = vi.spyOn(eventDispatcher, 'dispatch');
+
+    doc.querySelector('p')!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+
+    return dispatch.mock.calls
+      .filter(
+        ([event, detail]) => event === 'footnote-selection' && (detail as { xray?: boolean }).xray,
+      )
+      .map(([, detail]) => (detail as { range: Range }).range.toString());
+  };
+
+  it('reports a tap on an underlined name as an X-Ray lookup of it', async () => {
+    expect(tapName(await loadNote())).toEqual(['Alice']);
+  });
+
+  it('leaves a tap on a highlighted name to the highlight', async () => {
+    expect(tapName(await loadNote(true))).toEqual([]);
   });
 });
 
@@ -504,6 +671,23 @@ describe('FootnotePopup jump to location', () => {
       vi.unstubAllGlobals();
     });
 
+    // A click in the note moves focus into its frame, where the popup's own key
+    // handling can't hear.
+    it('closes on Escape typed inside the note, not on other keys', async () => {
+      const { doc, dispatch } = await loadPopupDoc();
+
+      await act(async () => {
+        for (const key of ['Enter', 'Tab', 'a', 'ArrowRight']) fireEvent.keyDown(doc.body, { key });
+      });
+      expect(screen.getByTestId('popup').dataset['open']).toBe('true');
+
+      await act(async () => {
+        fireEvent.keyDown(doc.body, { key: 'Escape' });
+      });
+      expect(screen.getByTestId('popup').dataset['open']).toBe('false');
+      expect(dispatch).toHaveBeenCalledWith('footnote-selection', { key: BOOK_KEY, closed: true });
+    });
+
     // A tap on a highlight opens the toolbar from its click, and on touch
     // devices the caret it drops lands after that; the debounced report of it
     // used to close the toolbar the tap had just opened.
@@ -606,6 +790,28 @@ describe('FootnotePopup jump to location', () => {
 
       expect(cleared()).toBe(1);
     });
+
+    // #8045: app text the user selected before (a definition in the Notebook)
+    // lets the iOS system menu through. A footnote selection shows Readest's
+    // toolbar, so it takes the menu back off at once, not after the debounce.
+    it('takes the iOS system menu off a footnote selection', async () => {
+      hoisted.appService = { isMobile: true, isIOSApp: true };
+      try {
+        const { doc } = await loadPopupDoc();
+        const { suppressSystemSelectionMenu } = await import('@/hooks/useSystemSelectionMenu');
+        suppressSystemSelectionMenu(false);
+
+        doc.getSelection()!.selectAllChildren(doc.body.firstChild!);
+        doc.dispatchEvent(new Event('selectionchange'));
+
+        expect(hoisted.setSelectionSuppressed.mock.calls.at(-1)?.[0]).toEqual({
+          target: 'menu',
+          suppressed: true,
+        });
+      } finally {
+        hoisted.appService = { isMobile: false, isIOSApp: false };
+      }
+    });
   });
 
   it('offers no jump for popups synthesized from a data attribute', async () => {
@@ -643,6 +849,8 @@ describe('FootnotePopup jump to location', () => {
     expect(note.style.fontSize).toBe('22px');
     expect(note.style.lineHeight).toBe('1.8');
     expect(note.style.fontWeight).toBe('300');
+    expect(note.style.webkitTextStrokeWidth).toBe('0.02em');
+    expect(note.style.paintOrder).toBe('stroke');
   });
 
   // #6390: the soft keyboard the note editor raises fires a window resize on
@@ -784,8 +992,9 @@ describe('FootnotePopup jump to location', () => {
       await block({ dir: 'down', size: 100 });
 
       expect(popup.dataset['anchorY']).toBe('110');
-      // 300 tall, anchored at 110 with 10px padding: 180px left, not 242.
-      expect(popup.dataset['height']).toBe('180');
+      // 300 tall, anchored at 110 with 10px padding and the 6px arrow gap:
+      // 174px left, not 242.
+      expect(popup.dataset['height']).toBe('174');
     });
 
     it('stays put when the toolbar goes away while it is open', async () => {

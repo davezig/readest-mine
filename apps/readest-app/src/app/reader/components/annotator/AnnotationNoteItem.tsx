@@ -10,6 +10,7 @@ import { useSidebarStore } from '@/store/sidebarStore';
 import { useTranslation } from '@/hooks/useTranslation';
 import { useResponsiveSize } from '@/hooks/useResponsiveSize';
 import { parseNoteMarkdown } from '../../utils/noteMarkdown';
+import { followHtmlLink } from '@/utils/htmlLinks';
 
 interface AnnotationNoteItemProps {
   bookKey: string;
@@ -46,7 +47,7 @@ const AnnotationNoteItem: React.FC<AnnotationNoteItemProps> = ({
   const getConfig = useBookDataStore((s) => s.getConfig);
   const setConfig = useBookDataStore((s) => s.setConfig);
   const { setHoveredBookKey } = useReaderStore();
-  const { setSideBarVisible } = useSidebarStore();
+  const { setSideBarVisible, setSideBarBookKey } = useSidebarStore();
   const size16 = useResponsiveSize(16);
   // Same parser (and sanitizer) as the sidebar so a note previews identically
   // in both places (#5785); cached because the popup re-renders on every
@@ -65,6 +66,7 @@ const AnnotationNoteItem: React.FC<AnnotationNoteItemProps> = ({
     }
 
     setHoveredBookKey('');
+    setSideBarBookKey(bookKey);
     setSideBarVisible(true);
     const config = getConfig(bookKey);
     if (config?.viewSettings) {
@@ -102,6 +104,7 @@ const AnnotationNoteItem: React.FC<AnnotationNoteItemProps> = ({
           <div className='flex flex-col justify-between gap-2'>
             <div
               className='prose prose-sm max-w-none'
+              onClick={followHtmlLink}
               dangerouslySetInnerHTML={{ __html: noteHtml }}
             />
             <div className='flex items-center justify-between gap-2'>

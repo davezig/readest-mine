@@ -12,6 +12,7 @@ mod desktop;
 mod mobile;
 
 mod commands;
+mod cover_screen;
 mod error;
 mod models;
 mod platform;
@@ -53,7 +54,15 @@ impl<R: Runtime> Default for DirectoryCallbackState<R> {
 
 /// Initializes the plugin.
 pub fn init<R: Runtime>() -> TauriPlugin<R> {
-    Builder::new("native-bridge")
+    // The app calls this before UIApplicationMain, while iOS still takes it.
+    #[cfg(target_os = "ios")]
+    unsafe {
+        mobile::register_background_refresh()
+    };
+    let builder = Builder::new("native-bridge");
+    #[cfg(desktop)]
+    let builder = builder.on_page_load(|webview, _| desktop::remove_page_covers(webview));
+    builder
         .invoke_handler(tauri::generate_handler![
             commands::auth_with_safari,
             commands::auth_with_custom_tab,
@@ -117,6 +126,10 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             commands::update_reading_widget,
             commands::get_reading_widget_instances,
             commands::set_reading_widget_catalog,
+            cover_screen::get_cover_screen_status,
+            cover_screen::set_cover_screen_book,
+            cover_screen::start_cover_screen,
+            cover_screen::stop_cover_screen,
             commands::capture_webview_region,
             commands::paper_curl,
             commands::cover_webview_region,

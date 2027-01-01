@@ -4,6 +4,8 @@ import { useEnv } from '@/context/EnvContext';
 import { useTranslation } from '@/hooks/useTranslation';
 import { useCustomTTSStore } from '@/store/customTTSStore';
 import {
+  isElevenLabsService,
+  isFishService,
   isMiMoService,
   OpenAICompatibleSpeechProvider,
   speechEndpoint,
@@ -16,6 +18,7 @@ import {
   SettingsSelect,
   SettingsSwitchRow,
 } from './primitives';
+import RequestOptionsFields, { useRequestOptions } from './RequestOptions';
 import SubPageHeader from './SubPageHeader';
 
 const BASE_URL_PRESETS = [
@@ -55,6 +58,7 @@ const CustomTTSServiceEditor: React.FC<CustomTTSServiceEditorProps> = ({ service
   const [testing, setTesting] = useState(false);
   const [error, setError] = useState('');
   const [voiceCount, setVoiceCount] = useState<number | null>(null);
+  const requestOptions = useRequestOptions(service);
 
   const canSave = !!draft.name.trim() && !!draft.baseUrl.trim() && !!draft.model.trim();
 
@@ -64,23 +68,32 @@ const CustomTTSServiceEditor: React.FC<CustomTTSServiceEditorProps> = ({ service
     setVoiceCount(null);
   };
 
-  const cleaned = (): Draft => ({
-    ...draft,
-    name: draft.name.trim(),
-    baseUrl: draft.baseUrl.trim(),
-    model: draft.model.trim(),
-    instructions: draft.instructions?.trim() || undefined,
-    // A cleared list stays '' rather than undefined, so it syncs.
-    voices: draft.voices?.trim(),
-  });
+  // Null when an advanced field can't be used; it says why itself.
+  const cleaned = (): Draft | null => {
+    const options = requestOptions.read();
+    return (
+      options && {
+        ...draft,
+        ...options,
+        name: draft.name.trim(),
+        baseUrl: draft.baseUrl.trim(),
+        model: draft.model.trim(),
+        instructions: draft.instructions?.trim() || undefined,
+        // A cleared list stays '' rather than undefined, so it syncs.
+        voices: draft.voices?.trim(),
+      }
+    );
+  };
 
   // Lists the service's voices and speaks a short sample with the first one,
   // straight from this device.
   const handleTest = async () => {
+    const values = cleaned();
+    if (!values) return;
     setTesting(true);
     setError('');
     setVoiceCount(null);
-    const test: CustomTTSService = { ...cleaned(), id: 'test', addedAt: 0, updatedAt: 0 };
+    const test: CustomTTSService = { ...values, id: 'test', addedAt: 0, updatedAt: 0 };
     try {
       const provider = new OpenAICompatibleSpeechProvider(
         () => [test],
@@ -114,9 +127,11 @@ const CustomTTSServiceEditor: React.FC<CustomTTSServiceEditorProps> = ({ service
   };
 
   const handleSave = () => {
+    const values = cleaned();
+    if (!values) return;
     const store = useCustomTTSStore.getState();
-    if (service) store.updateService(service.id, cleaned());
-    else store.addService(cleaned());
+    if (service) store.updateService(service.id, values);
+    else store.addService(values);
     void store.saveCustomTTSServices(envConfig);
     onBack();
   };
@@ -157,7 +172,8 @@ const CustomTTSServiceEditor: React.FC<CustomTTSServiceEditorProps> = ({ service
           <input
             id='tts-base-url'
             type='text'
-            className={inputClass}
+            dir='ltr'
+            className={`${inputClass} rtl:text-right`}
             value={draft.baseUrl}
             onChange={(e) => update({ baseUrl: e.target.value })}
             list='custom-tts-base-urls'
@@ -208,17 +224,19 @@ const CustomTTSServiceEditor: React.FC<CustomTTSServiceEditorProps> = ({ service
             placeholder='Kore, Puck, Zephyr'
           />
         </Field>
-        <Field id='tts-instructions' label={_('Instructions')}>
-          <textarea
-            id='tts-instructions'
-            className='textarea textarea-sm eink-bordered w-full'
-            rows={3}
-            value={draft.instructions ?? ''}
-            onChange={(e) => update({ instructions: e.target.value })}
-            placeholder={_('Optional, for models that accept a speaking style')}
-          />
-        </Field>
-        {!isMiMoService(draft) && (
+        {!isFishService(draft) && !isElevenLabsService(draft) && (
+          <Field id='tts-instructions' label={_('Instructions')}>
+            <textarea
+              id='tts-instructions'
+              className='textarea textarea-sm eink-bordered w-full'
+              rows={3}
+              value={draft.instructions ?? ''}
+              onChange={(e) => update({ instructions: e.target.value })}
+              placeholder={_('Optional, for models that accept a speaking style')}
+            />
+          </Field>
+        )}
+        {!isMiMoService(draft) && !isFishService(draft) && !isElevenLabsService(draft) && (
           <SettingsRow label={_('Format')}>
             <SettingsSelect
               value={draft.responseFormat ?? 'mp3'}
@@ -240,6 +258,17 @@ const CustomTTSServiceEditor: React.FC<CustomTTSServiceEditorProps> = ({ service
           onChange={() => update({ disabled: !draft.disabled || undefined })}
         />
       </BoxedList>
+
+      <RequestOptionsFields
+        idPrefix='tts'
+        options={requestOptions}
+        onEdit={() => update({})}
+        headersPlaceholder='X-Header-Name: value'
+        bodyPlaceholder={'{\n  "voice": null,\n  "voice_id": "{{voice}}"\n}'}
+        bodyHint={_('{{placeholder}} becomes the ID of the selected voice', {
+          placeholder: '{{voice}}',
+        })}
+      />
 
       <div className='flex flex-col gap-3 px-4'>
         {error && <p className='text-error whitespace-pre-line break-words text-sm'>{error}</p>}

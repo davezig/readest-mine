@@ -115,6 +115,20 @@ describe('FileSyncEngine.pushBookConfig position guard', () => {
     expect(written).toHaveLength(0);
   });
 
+  test("the book's own CSS and characters travel while the remote position stays", async () => {
+    const styles = { userStylesheet: 'p{}', userUIStylesheet: '', userStylesheetsUpdatedAt: 9 };
+    const ttsRoles = { updatedAt: 9 } as never;
+    const local = { ...unread, booknotes: [], viewSettings: { ...styles, ttsRoles } };
+    const [written] = await push(remoteJson, local);
+    expect(written.config).toMatchObject({ location: 'far', updatedAt: 500 });
+    expect(written).toMatchObject({ userStylesheets: styles, ttsRoles });
+
+    // Newer ones there are left alone, and nothing is written for older ones here.
+    const newer = { ...JSON.parse(remoteJson), ttsRoles: { updatedAt: 10 } };
+    newer.userStylesheets = { ...styles, userStylesheetsUpdatedAt: 10 };
+    expect(await push(JSON.stringify(newer), local)).toHaveLength(0);
+  });
+
   describe('furthest position', () => {
     const farther = { epoch: 0, fraction: 0.8, reachedAt: 900, deviceId: 'phone' };
     const shorter = { epoch: 0, fraction: 0.3, reachedAt: 900, deviceId: 'phone' };

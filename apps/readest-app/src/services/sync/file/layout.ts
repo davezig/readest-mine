@@ -39,6 +39,14 @@ export const SYNC_BOOK_COVER_FILE = 'cover.png';
 // per-book subdirectory. Additive to the frozen layout above: older clients
 // simply never look inside it.
 export const SYNC_BOOK_TTS_DIR = 'tts';
+// X-Ray batches (#8139), additive the same way.
+export const SYNC_BOOK_XRAY_DIR = 'xray';
+// Translation batches (#8440), additive the same way.
+export const SYNC_BOOK_TRANSLATIONS_DIR = 'translations';
+// Who speaks in the book, for Read Aloud, additive the same way.
+export const SYNC_BOOK_SPEAKERS_DIR = 'speakers';
+// A feed's article batches (#9348), additive the same way.
+export const SYNC_BOOK_ARTICLES_DIR = 'articles';
 // Custom fonts (#7793): `fonts.json` lists them, each file sits in
 // `fonts/<contentId>/`. Also additive: older clients never read either.
 export const SYNC_FONTS_FILE = 'fonts.json';

@@ -6,6 +6,7 @@ import {
   createWithinGroupSorter,
   createGroupSorter,
   getGroupSortValue,
+  getBookSortValue,
   compareSortValues,
   createBookSorter,
   ensureLibrarySortByType,
@@ -22,10 +23,11 @@ import {
   buildGroupNameUpdatedAt,
   resolveCurrentShelfBooks,
   withTimeRemainingLast,
+  getCalibreGroupColumns,
 } from '../../app/library/utils/libraryUtils';
 import { Book, BooksGroup, ReadingStatus } from '../../types/book';
 import { LibraryGroupByType, LibrarySortByType } from '../../types/settings';
-import { BookMetadata } from '@/libs/document';
+import { BookMetadata, CalibreCustomColumn } from '@/libs/document';
 
 // Helper to create mock books with minimal required fields
 const createMockBook = (
@@ -331,6 +333,111 @@ describe('createBookGroups', () => {
       expect(groups.map((g) => g.name)).toEqual(['Tessa Hale']);
     });
 
+    // #8237: calibre writes each author as "Last, First" in its own dc:creator.
+    it.each([
+      [
+        'en',
+        'Lindgren, Astrid and Le Guin, Ursula Kroeber',
+        ['Lindgren, Astrid', 'Le Guin, Ursula Kroeber'],
+      ],
+      ['sv', 'Lindgren, Astrid och Wikland, Ilon', ['Lindgren, Astrid', 'Wikland, Ilon']],
+      ['ja', 'Murakami, Haruki、Rubin, Jay', ['Murakami, Haruki', 'Rubin, Jay']],
+    ])('should keep each "Last, First" creator of a %s book as one author', (lang, author, creators) => {
+      const books = [
+        createMockBook({
+          hash: '1',
+          author,
+          primaryLanguage: lang,
+          metadata: { author: asCreators(creators) },
+        }),
+      ];
+
+      const result = createBookGroups(books, LibraryGroupByType.Author);
+
+      const groups = result.filter((item): item is BooksGroup => 'books' in item);
+      expect(groups.map((g) => g.name)).toEqual(creators);
+    });
+
+    // An EPUB's lone dc:creator, or the name an OPDS feed gives, is one person.
+    it.each([
+      ['sv', 'Lindgren, Astrid'],
+      ['en', 'Le Guin, Ursula Kroeber'],
+      ['ja', 'Murakami, Haruki'],
+    ])('should keep a %s EPUB\'s one creator "%s" as one author', (lang, name) => {
+      const asObject = { name } as unknown as BookMetadata['author'];
+      for (const creator of [name, asObject]) {
+        const books = [
+          createMockBook({
+            hash: '1',
+            author: name,
+            primaryLanguage: lang,
+            metadata: { author: creator },
+          }),
+        ];
+
+        const result = createBookGroups(books, LibraryGroupByType.Author);
+
+        const groups = result.filter((item): item is BooksGroup => 'books' in item);
+        expect(groups.map((g) => g.name)).toEqual([name]);
+      }
+    });
+
+    it('should keep a MOBI creator record "Lindgren, Astrid" as one author', () => {
+      const books = [
+        createMockBook({
+          hash: '1',
+          format: 'MOBI',
+          author: 'Lindgren, Astrid',
+          primaryLanguage: 'sv',
+          metadata: { author: asCreators(['Lindgren, Astrid']) },
+        }),
+      ];
+
+      const result = createBookGroups(books, LibraryGroupByType.Author);
+
+      const groups = result.filter((item): item is BooksGroup => 'books' in item);
+      expect(groups.map((g) => g.name)).toEqual(['Lindgren, Astrid']);
+    });
+
+    // A PDF's Author (or its one XMP entry), a comic's Writer and an Audiobookshelf
+    // author are free text that often lists several people.
+    it.each([
+      ['PDF', 'John Smith, Jane Doe'],
+      ['PDF', asCreators(['John Smith, Jane Doe'])],
+      ['CBZ', 'John Smith, Jane Doe'],
+      ['ABS', 'John Smith, Jane Doe'],
+    ] as const)('should still split a %s author "John Smith, Jane Doe"', (format, creator) => {
+      const books = [
+        createMockBook({
+          hash: '1',
+          format,
+          author: 'John Smith, Jane Doe',
+          metadata: { author: creator as BookMetadata['author'] },
+        }),
+      ];
+
+      const result = createBookGroups(books, LibraryGroupByType.Author);
+
+      const groups = result.filter((item): item is BooksGroup => 'books' in item);
+      expect(groups.map((g) => g.name)).toEqual(['John Smith', 'Jane Doe']);
+    });
+
+    it('should still split an EPUB creator holding CJK names at the comma', () => {
+      const books = [
+        createMockBook({
+          hash: '1',
+          author: '村上春树, 林少华',
+          primaryLanguage: 'zh',
+          metadata: { author: '村上春树, 林少华' },
+        }),
+      ];
+
+      const result = createBookGroups(books, LibraryGroupByType.Author);
+
+      const groups = result.filter((item): item is BooksGroup => 'books' in item);
+      expect(groups.map((g) => g.name)).toEqual(['村上春树', '林少华']);
+    });
+
     it('should leave books without author as ungrouped', () => {
       const books = [
         createMockBook({ hash: '1', title: 'Book 1', author: 'Author A' }),
@@ -534,6 +641,104 @@ describe('createBookGroups', () => {
         ['Unread', undefined],
       ]);
     });
+  });
+
+  describe('groupBy: a Calibre custom column (#8706)', () => {
+    const column = (label: string, value: CalibreCustomColumn['value'], datatype = 'text') => ({
+      label,
+      name: label.toUpperCase(),
+      datatype,
+      value,
+    });
+
+    it('groups by each value of the column and leaves books without one ungrouped', () => {
+      const books = [
+        createMockBook({
+          hash: 'single',
+          tags: ['Fantasy'],
+          metadata: { calibreColumns: [column('shelf', ' Fantasy ', 'enumeration')] },
+        }),
+        createMockBook({
+          hash: 'multi',
+          metadata: { calibreColumns: [column('shelf', ['Fantasy', 'Classics', 'Fantasy'])] },
+        }),
+        createMockBook({
+          hash: 'other-column',
+          metadata: { calibreColumns: [column('genre', 'Fantasy')] },
+        }),
+        createMockBook({ hash: 'none' }),
+      ];
+
+      const result = createBookGroups(books, 'calibre:shelf');
+      const groups = result.filter((item): item is BooksGroup => 'books' in item);
+      const standalone = result.filter((item): item is Book => 'format' in item);
+
+      expect(groups.map(({ name, books }) => [name, books.map(({ hash }) => hash)])).toEqual([
+        ['Fantasy', ['single', 'multi']],
+        ['Classics', ['multi']],
+      ]);
+      expect(standalone.map(({ hash }) => hash)).toEqual(['other-column', 'none']);
+      // A tag of the same name is a different group.
+      const tagGroup = createBookGroups(books, LibraryGroupByType.Tag).find(
+        (item): item is BooksGroup => 'books' in item,
+      )!;
+      expect(groups[0]!.id).not.toBe(tagGroup.id);
+      expect(
+        resolveCurrentShelfBooks(books, 'calibre:shelf', groups[1]!.id).map(({ hash }) => hash),
+      ).toEqual(['multi']);
+    });
+
+    it('never makes groups from long-text, numeric, date or yes/no columns', () => {
+      for (const [datatype, value] of [
+        ['comments', '<p>Notes</p>'],
+        ['rating', 8],
+        ['int', 3],
+        ['datetime', '2024-01-01T00:00:00+00:00'],
+        ['bool', true],
+      ] as const) {
+        const book = createMockBook({
+          metadata: { calibreColumns: [column('x', value, datatype)] },
+        });
+        expect(createBookGroups([book], 'calibre:x')).toEqual([book]);
+      }
+    });
+  });
+});
+
+describe('getCalibreGroupColumns', () => {
+  it('lists each column whose values can name groups once, by name', () => {
+    const books = [
+      createMockBook({
+        metadata: {
+          calibreColumns: [
+            { label: 'shelf', name: 'Shelves', datatype: 'text', value: ['A'] },
+            { label: 'notes', name: 'Notes', datatype: 'comments', value: '<p>x</p>' },
+            { label: 'mood', name: 'Mood', datatype: 'enumeration', value: 'Calm' },
+          ],
+        },
+      }),
+      createMockBook({
+        metadata: {
+          calibreColumns: [
+            { label: 'shelf', name: 'Shelves', datatype: 'text', value: ['B'] },
+            { label: 'rating', name: 'My rating', datatype: 'rating', value: 6 },
+            { label: 'arc', name: 'Arc', datatype: 'series', value: 'Saga', extra: 2 },
+          ],
+        },
+      }),
+      createMockBook({
+        deletedAt: 1,
+        metadata: {
+          calibreColumns: [{ label: 'gone', name: 'Gone', datatype: 'text', value: 'x' }],
+        },
+      }),
+    ];
+
+    expect(getCalibreGroupColumns(books)).toEqual([
+      { value: 'calibre:arc', label: 'Arc' },
+      { value: 'calibre:mood', label: 'Mood' },
+      { value: 'calibre:shelf', label: 'Shelves' },
+    ]);
   });
 });
 
@@ -791,6 +996,17 @@ describe('getGroupSortValue', () => {
     });
     expect(getGroupSortValue(group, LibrarySortByType.Author, LibraryGroupByType.Author)).toBe(
       'Pratchett, Terry',
+    );
+  });
+
+  // #8237: an author group names one person, so its comma is already last name first.
+  it('should keep an author group written last name first as it is', () => {
+    const group = createMockGroup({
+      name: 'Le Guin, Ursula Kroeber',
+      books: [createMockBook({ author: 'Le Guin, Ursula Kroeber' })],
+    });
+    expect(getGroupSortValue(group, LibrarySortByType.Author, LibraryGroupByType.Author)).toBe(
+      'Le Guin, Ursula Kroeber',
     );
   });
 
@@ -1265,6 +1481,115 @@ describe('createBookSorter - independent sort orders', () => {
   });
 });
 
+// #8585: a book with several authors sorts under its first author's last name,
+// not the last word of the joined author string.
+describe('author sort - first author', () => {
+  const creators = (...names: string[]) =>
+    names.map((name) => ({ name })) as unknown as BookMetadata['author'];
+
+  it('should sort a co-authored book under its first author', () => {
+    const books = [
+      createMockBook({ title: 'Good Omens', author: 'Terry Pratchett and Neil Gaiman' }),
+      createMockBook({ title: 'Dune', author: 'Frank Herbert' }),
+      createMockBook({ title: 'Coraline', author: 'Neil Gaiman' }),
+    ];
+    const sorted = [...books].sort(createBookSorter(LibrarySortByType.Author, 'en'));
+
+    expect(sorted.map((book) => book.title)).toEqual(['Coraline', 'Dune', 'Good Omens']);
+  });
+
+  it("should read the first author from the book's creators", () => {
+    const german = createMockBook({
+      author: 'Terry Pratchett und Neil Gaiman',
+      primaryLanguage: 'de',
+      metadata: { author: creators('Terry Pratchett', 'Neil Gaiman') },
+    });
+    const lastNameFirst = createMockBook({
+      author: 'Pratchett, Terry and Gaiman, Neil',
+      primaryLanguage: 'en',
+      metadata: { author: creators('Pratchett, Terry', 'Gaiman, Neil') },
+    });
+
+    expect(getBookSortValue(german, LibrarySortByType.Author)).toBe('Pratchett, Terry');
+    expect(getBookSortValue(lastNameFirst, LibrarySortByType.Author)).toBe('Pratchett, Terry');
+  });
+
+  it('should follow an author edited in place', () => {
+    const book = createMockBook({ author: 'Terry Pratchett and Neil Gaiman' });
+    expect(getBookSortValue(book, LibrarySortByType.Author)).toBe('Pratchett, Terry');
+
+    book.author = 'Neil Gaiman and Terry Pratchett';
+    expect(getBookSortValue(book, LibrarySortByType.Author)).toBe('Gaiman, Neil');
+  });
+
+  // #9657: both were done for every comparison of a sort.
+  describe('in a large library', () => {
+    const books = Array.from({ length: 200 }, (_, i) => {
+      const name = `Author${(i * 7) % 200} Name${(i * 13) % 200}`;
+      return createMockBook({ author: name, metadata: { author: creators(name) } });
+    });
+
+    it('should not look up the UI language for names without a translation', () => {
+      books.sort(createBookSorter(LibrarySortByType.Author, 'en'));
+      const getItem = vi.spyOn(localStorage, 'getItem');
+      try {
+        books.sort(createBookSorter(LibrarySortByType.Author, 'en', 'none', false));
+        expect(getItem).not.toHaveBeenCalled();
+      } finally {
+        getItem.mockRestore();
+      }
+    });
+
+    it('should compare names with one collator', () => {
+      const localeCompare = vi.spyOn(String.prototype, 'localeCompare');
+      try {
+        books.sort(createBookSorter(LibrarySortByType.Author, 'en'));
+        expect(localeCompare).not.toHaveBeenCalled();
+      } finally {
+        localeCompare.mockRestore();
+      }
+    });
+  });
+
+  // Names in several scripts are read in the UI language; the join was stored in English.
+  it('should follow a UI language change', () => {
+    const book = createMockBook({
+      author: 'Thomas Mann und Hermann Hesse',
+      primaryLanguage: 'de',
+      metadata: {
+        author: [
+          { name: { en: 'Thomas Mann', ja: 'トーマス・マン' } },
+          { name: { en: 'Hermann Hesse', ja: 'ヘルマン・ヘッセ' } },
+        ] as unknown as BookMetadata['author'],
+      },
+    });
+    try {
+      localStorage.setItem('i18nextLng', 'ja');
+      getBookSortValue(book, LibrarySortByType.Author);
+      localStorage.setItem('i18nextLng', 'en');
+      expect(getBookSortValue(book, LibrarySortByType.Author)).toBe('Mann, Thomas');
+    } finally {
+      localStorage.removeItem('i18nextLng');
+    }
+  });
+
+  it("should sort a series group under its first book's first author", () => {
+    const group: BooksGroup = {
+      id: 'long-earth',
+      name: 'The Long Earth',
+      displayName: 'The Long Earth',
+      updatedAt: Date.now(),
+      books: [
+        createMockBook({ author: 'Terry Pratchett and Stephen Baxter', primaryLanguage: 'en' }),
+      ],
+    };
+
+    expect(getGroupSortValue(group, LibrarySortByType.Author, LibraryGroupByType.Series)).toBe(
+      'Pratchett, Terry',
+    );
+  });
+});
+
 describe('createWithinGroupSorter - secondary sort order', () => {
   const books = [
     createMockBook({ hash: '1', title: 'Apple', author: 'Author A', updatedAt: 1000 }),
@@ -1490,6 +1815,15 @@ describe('ensureLibraryGroupByType', () => {
 
   it('should return fallback when value is empty string', () => {
     expect(ensureLibraryGroupByType('', LibraryGroupByType.Group)).toBe(LibraryGroupByType.Group);
+  });
+
+  it('accepts a Calibre column, but not the bare prefix', () => {
+    expect(ensureLibraryGroupByType('calibre:shelf', LibraryGroupByType.Group)).toBe(
+      'calibre:shelf',
+    );
+    expect(ensureLibraryGroupByType('calibre:', LibraryGroupByType.Group)).toBe(
+      LibraryGroupByType.Group,
+    );
   });
 });
 

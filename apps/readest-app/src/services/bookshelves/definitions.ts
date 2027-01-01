@@ -3,6 +3,7 @@ import type {
   BookshelfDefinition,
   BookshelfFilterGroup,
   BookshelfLayout,
+  BookshelfOPDSList,
   BookshelfRule,
 } from '@/types/bookshelf';
 import { LibrarySortByType, LibraryGroupByType, type SystemSettings } from '@/types/settings';
@@ -44,12 +45,14 @@ export const bookshelfName = (shelf: BookshelfDefinition) =>
         : shelf.id === FINISHED_BOOKSHELF_ID
           ? _('Finished books')
           : _('Default'));
+// The View menu's layout for shelves that aren't a carousel.
+export const viewModeLayout = (viewMode: string | undefined | null): BookshelfLayout =>
+  viewMode === 'list' || viewMode === 'masonry' ? viewMode : 'grid';
 // Keep existing serialized layouts compatible; only Carousel is a per-shelf choice.
 export const resolveBookshelfLayout = (
   shelf: BookshelfDefinition,
   viewMode: string | undefined | null,
-): BookshelfLayout =>
-  shelf.layout === 'carousel' ? 'carousel' : viewMode === 'list' ? 'list' : 'grid';
+): BookshelfLayout => (shelf.layout === 'carousel' ? 'carousel' : viewModeLayout(viewMode));
 export const BOOKSHELF_SORT_LABELS: Record<LibrarySortByType, string> = {
   custom: _('Custom'),
   title: _('Title'),
@@ -172,6 +175,16 @@ export const persistedBookshelfSchema: z.ZodType<BookshelfDefinition> = z
     limit: z.number().int().positive().max(Number.MAX_SAFE_INTEGER).optional(),
     exclusive: z.boolean(),
     includeExclusiveBooks: z.boolean(),
+    shareXRay: z.boolean().optional(),
+    opds: z
+      .object({
+        url: z.string().min(1),
+        title: z.string(),
+        catalogId: z.string().optional(),
+        catalogName: z.string(),
+      })
+      .loose()
+      .optional(),
   })
   .loose()
   .refine((s) => isBuiltinBookshelf(s.id) || !!s.name.trim(), {
@@ -241,6 +254,30 @@ export const createBookshelf = (name: string, id = crypto.randomUUID()): Bookshe
   exclusive: false,
   includeExclusiveBooks: false,
 });
+/** App versions without catalog shelves go by the filter, so no book may match it. */
+export const createOPDSBookshelf = (
+  name: string,
+  opds: BookshelfOPDSList,
+): BookshelfDefinition => ({
+  ...createBookshelf(name.slice(0, 120)),
+  opds,
+  filters: {
+    type: 'group',
+    match: 'all',
+    children: [true, false].map((value) => ({
+      type: 'rule',
+      field: 'currentlyReading',
+      kind: 'boolean',
+      operator: 'equals',
+      value,
+    })),
+  },
+});
+/** A new shelf goes right after Recently read. */
+export const insertBookshelf = (shelves: BookshelfDefinition[], shelf: BookshelfDefinition) => {
+  const index = shelves.findIndex((s) => s.id === RECENT_BOOKSHELF_ID) + 1;
+  return [...shelves.slice(0, index), shelf, ...shelves.slice(index)];
+};
 export const defaultBookshelves = (settings: Partial<SystemSettings>): BookshelfDefinition[] => [
   {
     ...createBookshelf('', RECENT_BOOKSHELF_ID),
@@ -296,7 +333,9 @@ export const defaultBookshelves = (settings: Partial<SystemSettings>): Bookshelf
     skeuomorphicCovers: settings.librarySkeuomorphicCovers ?? false,
     coverFit: settings.libraryCoverFit || 'crop',
     hideCovers: settings.libraryHideCovers ?? false,
-    layout: settings.libraryViewMode || 'grid',
+    // Synced definitions only accept the stored layouts; older clients would
+    // drop a Default shelf saved as Masonry and show no books.
+    layout: settings.libraryViewMode === 'list' ? 'list' : 'grid',
     sort: {
       by:
         (settings.librarySortByAuto ?? true) && settings.libraryGroupBy === 'series'

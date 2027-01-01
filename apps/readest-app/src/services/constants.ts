@@ -19,6 +19,8 @@ import {
 } from '@/types/book';
 import {
   HardcoverSettings,
+  AniListSettings,
+  NeoDBSettings,
   PageboundSettings,
   BookOrbitSettings,
   GrimmorySettings,
@@ -34,9 +36,15 @@ import {
   GoogleDriveSettings,
   S3Settings,
   OneDriveSettings,
+  DropboxSettings,
   ICloudSettings,
 } from '@/types/settings';
-import { UserStorageQuota, UserDailyTranslationQuota, UserDailyTTSQuota } from '@/types/quota';
+import {
+  UserQuota,
+  UserStorageQuota,
+  UserDailyTranslationQuota,
+  UserDailyTTSQuota,
+} from '@/types/quota';
 import { getDefaultMaxBlockSize, getDefaultMaxInlineSize } from '@/utils/config';
 import { stubTranslation as _ } from '@/utils/misc';
 import { DEFAULT_AI_SETTINGS } from './ai/constants';
@@ -70,6 +78,8 @@ export const SUPPORTED_BOOK_EXTS = [
   'pdf',
   'txt',
   'md',
+  // A zipped TextBundle; a plain .zip of Markdown comes in under 'zip'.
+  'textpack',
   'html',
   'htm',
   'mhtml',
@@ -80,6 +90,8 @@ export const SUPPORTED_BOOK_EXTS = [
   // entry point lets them through to that conversion.
   'docx',
   'rtf',
+  // An audiobook: importBook reads its tags, and it plays in the player (#9153).
+  'm4b',
 ];
 export const BOOK_ACCEPT_FORMATS = SUPPORTED_BOOK_EXTS.map((ext) => `.${ext}`).join(', ');
 export const BOOK_UNGROUPED_NAME = '';
@@ -151,6 +163,25 @@ export const DEFAULT_PAGEBOUND_SETTINGS = {
   lastSyncedAt: 0,
   autoSync: false,
 } as PageboundSettings;
+
+export const NEODB_DEFAULT_SERVER = 'https://neodb.social';
+
+export const DEFAULT_NEODB_SETTINGS = {
+  enabled: false,
+  server: NEODB_DEFAULT_SERVER,
+  accessToken: '',
+  username: '',
+  lastSyncedAt: 0,
+  autoSync: false,
+} as NeoDBSettings;
+
+export const DEFAULT_ANILIST_SETTINGS: AniListSettings = {
+  enabled: false,
+  accessToken: '',
+  username: '',
+  series: {},
+  lastSyncedAt: 0,
+};
 
 export const NOTION_API_BASE_URL = 'https://api.notion.com/v1';
 export const NOTION_API_VERSION = '2026-03-11';
@@ -232,6 +263,17 @@ export const DEFAULT_ICLOUD_SETTINGS = {
   lastSyncedAt: 0,
 } as ICloudSettings;
 
+export const DEFAULT_DROPBOX_SETTINGS = {
+  enabled: false,
+  syncProgress: true,
+  syncNotes: true,
+  syncBooks: false,
+  syncFonts: true,
+  strategy: 'silent',
+  deviceId: '',
+  lastSyncedAt: 0,
+} as DropboxSettings;
+
 export const DEFAULT_SYSTEM_SETTINGS: Partial<SystemSettings> = {
   keepLogin: false,
   alwaysOnTop: false,
@@ -240,6 +282,11 @@ export const DEFAULT_SYSTEM_SETTINGS: Partial<SystemSettings> = {
   autoCheckUpdates: true,
   updateChannel: 'stable',
   screenWakeLock: false,
+  ttsScreenWakeLock: false,
+  openLinksInApp: false,
+  coverScreenEnabled: false,
+  coverScreenDim: 0,
+  coverScreenFit: 'fit',
   autohideCursor: true,
   screenBrightness: -1, // -1~100, -1 for system default
   autoScreenBrightness: true,
@@ -263,6 +310,7 @@ export const DEFAULT_SYSTEM_SETTINGS: Partial<SystemSettings> = {
   telemetryEnabled: true,
   discordRichPresenceEnabled: false,
   libraryViewMode: 'grid',
+  opdsViewMode: 'grid',
   librarySortBy: LibrarySortByType.Updated,
   librarySortAscending: false,
   librarySortByAuto: true,
@@ -277,6 +325,8 @@ export const DEFAULT_SYSTEM_SETTINGS: Partial<SystemSettings> = {
   librarySkeuomorphicCovers: false,
   libraryHideCovers: false,
   libraryRecentShelfEnabled: false,
+  libraryBookDetailsPinned: false,
+  libraryBookDetailsWidth: 480,
 
   metadataSeriesCollapsed: false,
   metadataOthersCollapsed: false,
@@ -300,6 +350,8 @@ export const DEFAULT_SYSTEM_SETTINGS: Partial<SystemSettings> = {
   readwise: DEFAULT_READWISE_SETTINGS,
   hardcover: DEFAULT_HARDCOVER_SETTINGS,
   pagebound: DEFAULT_PAGEBOUND_SETTINGS,
+  neodb: DEFAULT_NEODB_SETTINGS,
+  anilist: DEFAULT_ANILIST_SETTINGS,
   notion: DEFAULT_NOTION_SETTINGS,
   obsidian: DEFAULT_OBSIDIAN_SETTINGS,
   webdav: DEFAULT_WEBDAV_SETTINGS,
@@ -307,6 +359,7 @@ export const DEFAULT_SYSTEM_SETTINGS: Partial<SystemSettings> = {
   s3: DEFAULT_S3_SETTINGS,
   onedrive: DEFAULT_ONEDRIVE_SETTINGS,
   icloud: DEFAULT_ICLOUD_SETTINGS,
+  dropbox: DEFAULT_DROPBOX_SETTINGS,
   aiSettings: DEFAULT_AI_SETTINGS,
 
   lastSyncedAtBooks: 0,
@@ -391,9 +444,11 @@ export const DEFAULT_BOOK_FONT: BookFont = {
   ignorePublisherFonts: [],
   defaultFont: 'Serif',
   defaultCJKFont: 'LXGW WenKai GB Screen',
+  fallbackFonts: [],
   defaultFontSize: 22,
   minimumFontSize: 8,
   fontWeight: 400,
+  textThickness: 0,
 };
 
 export const DEFAULT_BOOK_LAYOUT: BookLayout = {
@@ -410,11 +465,15 @@ export const DEFAULT_BOOK_LAYOUT: BookLayout = {
   scrolled: false,
   scrolledDirection: 'vertical',
   webtoonMode: false,
+  trimComicMargins: false,
+  splitWidePages: false,
+  panelView: false,
   lockHorizontalPan: false,
   noContinuousScroll: false,
   disableClick: false,
   disableSwipe: false,
   disablePullDownToBookmark: false,
+  disableLongPressSelect: false,
   fullscreenClickArea: false,
   swapClickArea: false,
   disableDoubleClick: false,
@@ -447,6 +506,7 @@ export const DEFAULT_BOOK_STYLE: BookStyle = {
   textIndent: 0,
   fullJustification: true,
   hyphenation: true,
+  removeBlankLines: false,
   theme: 'light',
   backgroundTextureId: 'none',
   backgroundOpacity: 0.6,
@@ -470,11 +530,14 @@ export const DEFAULT_BOOK_STYLE: BookStyle = {
   useBookLayout: false,
 
   zoomMode: 'fit-page',
+  scrolledZoomMode: 'fit-width',
   spreadMode: 'auto',
   keepCoverSpread: true,
   invertImgColorInDark: false,
   transparentImageBackground: false,
   applyThemeToPDF: false,
+  trimPDFMargins: false,
+  pdfCrop: { enabled: false, top: 0, right: 0, bottom: 0, left: 0, mirror: false },
   contrast: 100,
 };
 
@@ -501,6 +564,9 @@ export const DEFAULT_EINK_VIEW_SETTINGS: Partial<ViewSettings> = {
   isEink: true,
   animated: false,
   volumeKeysToFlip: true,
+  // Pages turn by tapping, as on phones: waiting out a double tap delays every
+  // turn (Readest Lite on a Kindle is e-ink without being mobile).
+  disableDoubleClick: true,
   // Matches the text-sm the header/footer used to hard-code in e-ink mode,
   // so e-ink devices keep their larger chrome once the size is configurable.
   headerFooterFontSize: 14,
@@ -533,6 +599,7 @@ export const DEFAULT_VIEW_CONFIG: ViewConfig = {
   showPaginationButtons: false,
   stablePageNumbers: true,
   progressStyle: 'fraction',
+  chineseNumerals: true,
   referencePageCount: 0,
 
   headerFooterFontSize: 12,
@@ -556,6 +623,8 @@ export const DEFAULT_VIEW_CONFIG: ViewConfig = {
   readingRulerStyle: 'band',
   readingRulerLineColor: '#808080',
   readingRulerLineThickness: 2,
+
+  xraySpoilerFree: true,
 };
 
 export const DEFAULT_TTS_CONFIG: TTSConfig = {
@@ -571,6 +640,7 @@ export const DEFAULT_TTS_CONFIG: TTSConfig = {
   ttsPlayerStyle: 'full',
   ttsSkipInlineAnnotations: false,
   ttsPauseAfterSentence: false,
+  ttsHideTextAhead: false,
 };
 
 export const DEFAULT_TRANSLATOR_CONFIG: TranslatorConfig = {
@@ -584,6 +654,8 @@ export const DEFAULT_TRANSLATOR_CONFIG: TranslatorConfig = {
   translationFontStyle: 'normal',
   translationFontSize: 1,
   translationColor: '',
+  translationOpacity: 1,
+  hideEmbeddedTranslation: false,
 };
 
 export const DEFAULT_NOTE_EXPORT_CONFIG: NoteExportConfig = {
@@ -599,6 +671,7 @@ export const DEFAULT_NOTE_EXPORT_CONFIG: NoteExportConfig = {
   includePageNumber: true,
   includeTimestamp: false,
   includeChapterSeparator: false,
+  includeNotebook: false,
   // Default to the app deeplink in the native app and the universal web link on
   // the web. Inlined platform check avoids a circular import with
   // environment.ts, which imports from this module.
@@ -615,8 +688,10 @@ export const DEFAULT_NOTE_EXPORT_CONFIG: NoteExportConfig = {
 export const DEFAULT_ANNOTATOR_CONFIG: AnnotatorConfig = {
   enableAnnotationQuickActions: true,
   annotationQuickAction: null,
+  showInstantDrawButton: true,
   keepSelectionAfterLookup: false,
   annotationToolbarItems: DEFAULT_ANNOTATION_TOOLBAR_ITEMS,
+  annotationToolbarMoreItems: [],
   copyToNotebook: false,
   copyWithCitation: false,
   noteExportConfig: DEFAULT_NOTE_EXPORT_CONFIG,
@@ -1063,6 +1138,10 @@ export const MAX_FONT_SIZE = 120;
 export const MIN_FONT_SIZE = 8;
 export const FONT_SIZE_STEP = 1;
 
+// Settings > Language > Translated Text > Opacity, and its shortcuts.
+export const MIN_TRANSLATION_OPACITY = 0.1;
+export const TRANSLATION_OPACITY_STEP = 0.1;
+
 export const MAX_CONTRAST = 300;
 export const MIN_CONTRAST = 50;
 export const CONTRAST_STEP = 10;
@@ -1097,6 +1176,16 @@ export const DEFAULT_DAILY_TTS_QUOTA: UserDailyTTSQuota = {
   plus: 500_000,
   pro: 1_000_000,
   purchase: 0,
+};
+
+// Readest Cloud AI credits a week (X-Ray and the Context Dictionary). A credit
+// is 10,000 tokens, an output token counting as 5. A one-time purchase gets
+// Free's: AI costs every month, which a one-time payment doesn't fund.
+export const WEEKLY_AI_CREDITS: UserQuota = {
+  free: 5,
+  plus: 50,
+  pro: 200,
+  purchase: 5,
 };
 
 // Readest Voice previews: one sample of at most this many characters, open to

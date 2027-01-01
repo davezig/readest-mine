@@ -102,8 +102,8 @@ export const getHorizontalInsetStyle = (
 /**
  * Horizontal inset padding for a slide-in panel. The full-width mobile sheet
  * is padded on both sides; a side panel only meets the screen on `screenEdge`
- * (the sidebar is always physically left, the notebook right), and padding its
- * inner edge would leave a dead band against the page.
+ * (the sidebar's left, the notebook's right, swapped in an RTL UI), and
+ * padding its inner edge would leave a dead band against the page.
  */
 export const getPanelHorizontalInsetStyle = (
   insets: Insets | null | undefined,
@@ -139,16 +139,19 @@ export const getSpreadColumnGap = (
  * outer edge, `gapPercent / 2 % + insetPx / 2 px` from the paginator host. A
  * column gap past twice the derived gap pulls that edge in to half the gap
  * (foliate-js getColumnGapHostTracks), so the padding is floored there;
- * `hostOffsetPx` is the host's offset inside the book cell (the Duo inset).
+ * `hostOffsetPx` is the host's offset inside the book cell (the Duo inset), and
+ * `clearancePx` what a rounded screen corner needs (getCornerClearance).
  */
 export const getMarginalInlinePadding = (
   gapPercent: number,
   insetPx: number,
   columnGapPx = 0,
   hostOffsetPx = 0,
+  clearancePx = 0,
 ) => {
-  const padding = `calc(${gapPercent / 2}% + ${insetPx / 2}px)`;
-  return columnGapPx > 0 ? `max(${padding}, ${columnGapPx / 2 + hostOffsetPx}px)` : padding;
+  const base = `calc(${gapPercent / 2}% + ${insetPx / 2}px)`;
+  const padding = columnGapPx > 0 ? `max(${base}, ${columnGapPx / 2 + hostOffsetPx}px)` : base;
+  return clearancePx > 0 ? `max(${padding}, ${clearancePx.toFixed(1)}px)` : padding;
 };
 
 /**
@@ -255,6 +258,14 @@ export const getPopupBounds = (cellRect: Rect, insets: Insets): PopupBounds => {
 export const offsetPosition = (position: Position, origin: Point): Position => ({
   ...position,
   point: { x: position.point.x + origin.x, y: position.point.y + origin.y },
+});
+
+/** {@link getPopupBounds}' rect in the cell's coordinates. */
+export const getBoundsInCell = (rect: Rect, origin: Point): Rect => ({
+  left: origin.x,
+  top: origin.y,
+  right: origin.x + rect.right - rect.left,
+  bottom: origin.y + rect.bottom - rect.top,
 });
 
 /**

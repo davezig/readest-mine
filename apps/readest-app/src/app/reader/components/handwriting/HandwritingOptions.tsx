@@ -1,16 +1,9 @@
 import React from 'react';
-import { FaCheck } from 'react-icons/fa';
+import { FiMinus, FiPlus } from 'react-icons/fi';
 
-import {
-  HANDWRITING_COLORS,
-  HANDWRITING_WIDTHS,
-  MARKER_COLORS,
-  MARKER_WIDTHS,
-  type InkTool,
-} from '@/services/handwriting/model';
+import { HANDWRITING_WIDTHS, MARKER_WIDTHS, type InkTool } from '@/services/handwriting/model';
 import { useTranslation } from '@/hooks/useTranslation';
-import { useSettingsStore } from '@/store/settingsStore';
-import { useResponsiveSize } from '@/hooks/useResponsiveSize';
+import InkColors from './InkColors';
 
 interface HandwritingOptionsProps {
   tool: InkTool;
@@ -19,6 +12,8 @@ interface HandwritingOptionsProps {
   onSelectColor: (color: string) => void;
   onSelectWidth: (width: number) => void;
 }
+
+const WIDTH_STEP = 0.0005;
 
 /** The active tool's colors and widths. B&W e-ink has no colors to offer. */
 const HandwritingOptions: React.FC<HandwritingOptionsProps> = ({
@@ -29,43 +24,48 @@ const HandwritingOptions: React.FC<HandwritingOptionsProps> = ({
   onSelectWidth,
 }) => {
   const _ = useTranslation();
-  const { settings } = useSettingsStore();
-  const { isEink, isColorEink } = settings.globalViewSettings;
-  const showColors = !isEink || isColorEink;
-  const swatchSize = useResponsiveSize(20);
-  const checkSize = useResponsiveSize(10);
-  const colors = tool === 'marker' ? MARKER_COLORS : HANDWRITING_COLORS;
-  const widths = tool === 'marker' ? MARKER_WIDTHS : HANDWRITING_WIDTHS;
+  const marker = tool === 'marker';
+  const min = marker ? 0.005 : HANDWRITING_WIDTHS[0];
+  const max = (marker ? MARKER_WIDTHS : HANDWRITING_WIDTHS).at(-1)!;
+
+  const stepButton = (increase: boolean) => {
+    const atLimit = increase ? width >= max : width <= min;
+    return (
+      <button
+        type='button'
+        aria-label={increase ? _('Increase') : _('Decrease')}
+        // `disabled` would drop the focus, and the next Space would turn the page.
+        aria-disabled={atLimit}
+        className='btn btn-circle btn-ghost eink-bordered size-11 shrink-0 eink:aria-disabled:opacity-40'
+        onClick={() => {
+          if (atLimit) return;
+          onSelectWidth(Number((width + (increase ? WIDTH_STEP : -WIDTH_STEP)).toFixed(4)));
+        }}
+      >
+        {increase ? <FiPlus /> : <FiMinus />}
+      </button>
+    );
+  };
 
   return (
     <div className='flex flex-col gap-3'>
-      {showColors && (
-        <div className='flex items-center gap-1.5'>
-          {colors.map((hex) => (
-            <button
-              key={hex}
-              type='button'
-              aria-label={_('Ink Color')}
-              aria-pressed={color === hex}
-              onClick={() => onSelectColor(hex)}
-              style={{ width: swatchSize, height: swatchSize, backgroundColor: hex }}
-              className='flex shrink-0 items-center justify-center rounded-full p-0'
-            >
-              {color === hex && <FaCheck size={checkSize} className='text-white' />}
-            </button>
-          ))}
-        </div>
-      )}
-      <input
-        type='range'
-        aria-label={_('Pen Size')}
-        min={widths[0]}
-        max={widths[widths.length - 1]}
-        step={0.0005}
-        value={width}
-        onChange={(event) => onSelectWidth(Number(event.target.value))}
-        className='range range-xs eink-bordered w-40'
-      />
+      <div className='flex flex-wrap items-center empty:hidden'>
+        <InkColors marker={marker} color={color} onSelectColor={onSelectColor} />
+      </div>
+      <div className='flex flex-wrap items-center justify-between'>
+        {marker && stepButton(false)}
+        <input
+          type='range'
+          aria-label={_('Pen Size')}
+          min={min}
+          max={max}
+          step={WIDTH_STEP}
+          value={width}
+          onChange={(event) => onSelectWidth(event.target.valueAsNumber)}
+          className={`range range-xs eink-bordered max-w-full ${marker ? 'w-28' : 'w-40'}`}
+        />
+        {marker && stepButton(true)}
+      </div>
     </div>
   );
 };

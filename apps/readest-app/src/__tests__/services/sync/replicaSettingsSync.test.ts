@@ -21,13 +21,21 @@ vi.mock('@/services/sync/passphraseGate', () => ({
   ensurePassphraseUnlocked: () => ensurePassphraseMock(),
 }));
 
+const managerFlushMock = vi.fn(async () => {});
+vi.mock('@/services/sync/replicaSync', () => ({
+  getReplicaSync: () => ({ manager: { flush: managerFlushMock } }),
+}));
+
 import {
   __resetSettingsSyncForTests,
   applyRemoteSettings,
+  flushSettingsPublish,
   initSettingsSync,
   publishConnectionForget,
   publishSettingsIfChanged,
 } from '@/services/sync/replicaSettingsSync';
+import { useBookDataStore, type BookData } from '@/store/bookDataStore';
+import { useReaderStore, type ViewState } from '@/store/readerStore';
 import { useSettingsStore } from '@/store/settingsStore';
 import type { SystemSettings } from '@/types/settings';
 import type { EnvConfigType } from '@/services/environment';
@@ -755,6 +763,30 @@ describe('publishSettingsIfChanged', () => {
 });
 
 describe('applyRemoteSettings', () => {
+  // Saved as the book's own, the old CSS kept the new one from the book.
+  test('an open book leaves the CSS for all books that another device changed', () => {
+    const viewSettings = { userStylesheet: '', lineHeight: 2 };
+    const defaults = { userStylesheet: '', lineHeight: 1.4 };
+    useReaderStore.setState({
+      viewStates: {
+        'book-1': { key: 'book-1', isPrimary: true, viewSettings, defaults } as ViewState,
+      },
+    });
+    useBookDataStore.setState({
+      booksData: { book: { id: 'book', config: { viewSettings } } as BookData },
+    });
+    const globalViewSettings = defaults as SystemSettings['globalViewSettings'];
+    useSettingsStore.setState({ settings: makeSettings({ globalViewSettings }) });
+
+    applyRemoteSettings(makeEnvConfig(), {
+      name: 'singleton',
+      patch: { globalViewSettings: { userStylesheet: 'p { color: teal }' } },
+    } as unknown as Parameters<typeof applyRemoteSettings>[1]);
+
+    const { config } = useBookDataStore.getState().booksData['book']!;
+    expect(config?.viewSettings).toEqual({ lineHeight: 2 });
+  });
+
   test('merges patch into useSettingsStore and persists', () => {
     const env = makeEnvConfig();
     const userColors = [{ name: 'mint', color: '#a8e6cf' }];
@@ -1247,5 +1279,32 @@ describe('Forget a WebDAV / S3 connection (#7799)', () => {
     });
 
     expect(useSettingsStore.getState().settings[kind]).toMatchObject(connections[kind].forgotten);
+  });
+});
+
+describe('flushSettingsPublish', () => {
+  test('pushes a settings change still being published, for a caller about to reload', async () => {
+    await publishSettingsIfChanged(makeSettings());
+    const order: string[] = [];
+    let releasePublish!: () => void;
+    const publishHeld = new Promise<void>((resolve) => (releasePublish = resolve));
+    publishMock.mockImplementation(async () => {
+      await publishHeld;
+      order.push('queued');
+    });
+    managerFlushMock.mockImplementation(async () => {
+      order.push('pushed');
+    });
+    const next = makeSettings({
+      globalReadSettings: {
+        ...baseHighlight,
+        userHighlightColors: [{ name: 'mint', color: '#a8e6cf' }],
+      } as unknown as SystemSettings['globalReadSettings'],
+    });
+    void publishSettingsIfChanged(next);
+    const flushed = flushSettingsPublish();
+    setTimeout(releasePublish, 10);
+    await flushed;
+    expect(order).toEqual(['queued', 'pushed']);
   });
 });

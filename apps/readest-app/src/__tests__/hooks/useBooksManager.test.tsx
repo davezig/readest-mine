@@ -12,9 +12,10 @@ const h = vi.hoisted(() => ({
   setBookKeysMock: vi.fn(),
   setSideBarBookKeyMock: vi.fn(),
   bookKeys: [] as string[],
-  viewStates: {} as Record<string, { inited: boolean; view: object }>,
+  viewStates: {} as Record<string, { inited: boolean; view: object | null }>,
   hasProgress: true,
   progressListeners: new Set<() => void>(),
+  viewListeners: new Set<(state: object) => void>(),
 }));
 
 vi.mock('next/navigation', () => ({
@@ -29,11 +30,12 @@ vi.mock('@/hooks/useTranslation', () => ({
 }));
 vi.mock('@/store/readerStore', () => ({
   useReaderStore: Object.assign(
-    () => ({
-      bookKeys: h.bookKeys,
-      setBookKeys: h.setBookKeysMock,
-      initViewState: h.initViewStateMock,
-    }),
+    (select: (s: object) => unknown) =>
+      select({
+        bookKeys: h.bookKeys,
+        setBookKeys: h.setBookKeysMock,
+        initViewState: h.initViewStateMock,
+      }),
     {
       getState: () => ({
         getView: () => null,
@@ -41,7 +43,10 @@ vi.mock('@/store/readerStore', () => ({
         viewStates: h.viewStates,
         getProgress: () => (h.hasProgress ? {} : null),
       }),
-      subscribe: () => () => {},
+      subscribe: (listener: (state: object) => void) => {
+        h.viewListeners.add(listener);
+        return () => h.viewListeners.delete(listener);
+      },
     },
   ),
 }));
@@ -54,15 +59,17 @@ vi.mock('@/store/readerProgressStore', () => ({
   },
 }));
 vi.mock('@/store/sidebarStore', () => ({
-  useSidebarStore: () => ({ sideBarBookKey: null, setSideBarBookKey: h.setSideBarBookKeyMock }),
+  useSidebarStore: (select: (s: object) => unknown) =>
+    select({ sideBarBookKey: null, setSideBarBookKey: h.setSideBarBookKeyMock }),
 }));
 vi.mock('@/store/parallelViewStore', () => ({
-  useParallelViewStore: () => ({ setParallel: vi.fn() }),
+  useParallelViewStore: (select: (s: object) => unknown) => select({ setParallel: vi.fn() }),
 }));
 vi.mock('@/utils/nav', () => ({ navigateToReader: vi.fn() }));
 
 import useBooksManager from '@/app/reader/hooks/useBooksManager';
 import { setPendingTTSAutoplay } from '@/utils/ttsAutoplay';
+import { navigateToReader } from '@/utils/nav';
 
 describe('useBooksManager open-failure handling', () => {
   afterEach(() => {
@@ -72,6 +79,7 @@ describe('useBooksManager open-failure handling', () => {
     h.viewStates = {};
     h.hasProgress = true;
     h.progressListeners.clear();
+    h.viewListeners.clear();
     setPendingTTSAutoplay(null);
   });
 
@@ -114,6 +122,60 @@ describe('useBooksManager open-failure handling', () => {
 
     expect(dispatchSpy).toHaveBeenCalledWith('tts-speak', { bookKey: 'hash1-abc' });
     dispatchSpy.mockRestore();
+  });
+
+  // #8019: a link or "Open with" switches the open book in place. Pushing the
+  // new URL left the old book's URL behind it, so Back closed the book and
+  // landed on that URL, a reader with no book that spins forever.
+  it('replaces the reader URL when a link switches the open book', async () => {
+    h.bookKeys = ['hashA-abc'];
+    renderHook(() => useBooksManager());
+
+    await act(async () => {
+      eventDispatcher.dispatch('open-book-in-reader', { bookHash: 'hashB' });
+      await Promise.resolve();
+    });
+
+    expect(navigateToReader).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.any(Array),
+      '',
+      expect.objectContaining({ replace: true }),
+    );
+  });
+
+  it('pushes the reader URL when a book opens beside the current one', async () => {
+    h.bookKeys = ['hashA-abc'];
+    const { result } = renderHook(() => useBooksManager());
+
+    await act(async () => {
+      result.current.appendBook('hashB', true, false);
+      await Promise.resolve();
+    });
+
+    expect(navigateToReader).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.any(Array),
+      '',
+      expect.not.objectContaining({ replace: true }),
+    );
+  });
+
+  // #10123: nothing puts the view of a book closed while loading back, not even as failed.
+  it('stops waiting for a book that is closed while it loads', async () => {
+    h.bookKeys = ['hash1-abc'];
+    h.viewStates = { 'hash1-abc': { inited: false, view: null } };
+    renderHook(() => useBooksManager());
+    await act(async () => {
+      setPendingTTSAutoplay('hash1');
+      eventDispatcher.dispatch('open-book-in-reader', { bookHash: 'hash1', cfi: 'epubcfi(/6/4)' });
+      await Promise.resolve();
+    });
+    expect([h.viewListeners.size, h.progressListeners.size]).toEqual([2, 1]);
+
+    h.viewStates = {};
+    for (const listener of [...h.viewListeners]) listener({ viewStates: h.viewStates });
+    expect([h.viewListeners.size, h.progressListeners.size]).toEqual([0, 0]);
   });
 
   it('waits for the initial reading position before starting car autoplay', async () => {

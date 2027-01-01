@@ -8,10 +8,22 @@ interface NormalizedPattern {
   flags: string;
 }
 
+// Rules run on each other's output, so a few that each multiply the text make a
+// section too long to open (#9542). Rules may double its text, or add this many
+// characters to a shorter one.
+const MIN_GROWTH_LIMIT = 100_000;
+
 const isUnicodeWordChar = (char: string): boolean => /[\p{L}\p{N}_]/u.test(char || '');
 const isUnicodePunctuationOnly = (text: string): boolean =>
   /^\p{P}+$/u.test(text) && !isUnicodeWordChar(text);
 const hasUnicodeChars = (text: string): boolean => /[^\x00-\x7F]/.test(text);
+
+// Books print "isn’t" where a keyboard types "isn't", so an apostrophe that
+// touches a word in the pattern matches either. Other quote marks match as they
+// are. Runs on the regex source, which can have a `\b` between the two.
+const matchEitherApostrophe = (source: string): string =>
+  source.replace(/([\p{L}\p{N}])['’]|['’](?=(?:\\b)?[\p{L}\p{N}])/gu, "$1['’]");
+const straightApostrophes = (text: string): string => text.replace(/’/g, "'");
 
 // Scripts that don't use spaces between words (no word boundaries)
 // CJK: Chinese, Japanese, Korean
@@ -80,9 +92,11 @@ function normalizePattern(
 function isValidMatch(text: string, match: RegExpExecArray, rule: ProofreadRule): boolean {
   if (!rule.isRegex) {
     const isCaseSensitive = rule.caseSensitive !== false;
+    const matched = straightApostrophes(match[0]);
+    const pattern = straightApostrophes(rule.pattern);
     const isExactMatch = isCaseSensitive
-      ? match[0] === rule.pattern
-      : match[0].toLowerCase() === rule.pattern.toLowerCase();
+      ? matched === pattern
+      : matched.toLowerCase() === pattern.toLowerCase();
     if (!isExactMatch) return false;
   }
 
@@ -92,7 +106,7 @@ function isValidMatch(text: string, match: RegExpExecArray, rule: ProofreadRule)
   // Scripts without word boundaries (CJK, Thai, Lao, Khmer, Myanmar, Tibetan)
   // continue to use the existing adjacent-character exception below.
   if (
-    hasUnicodeChars(rule.pattern) &&
+    (hasUnicodeChars(rule.pattern) || (!rule.isRegex && hasUnicodeChars(match[0]))) &&
     !isUnicodePunctuationOnly(match[0]) &&
     !isPureNoWordBoundaryScript(rule.pattern)
   ) {
@@ -112,34 +126,48 @@ function isValidMatch(text: string, match: RegExpExecArray, rule: ProofreadRule)
 function applyReplacementMulti(
   textNodes: Text[],
   rule: ProofreadRule & { normalizedPattern: NormalizedPattern },
+  maxLength: number,
 ): void {
+  const { source, flags } = rule.normalizedPattern;
   let regex: RegExp;
   try {
-    regex = new RegExp(rule.normalizedPattern.source, rule.normalizedPattern.flags);
+    regex = new RegExp(rule.isRegex ? source : matchEitherApostrophe(source), flags);
   } catch {
     return;
   }
 
+  const edits: Array<{ textNode: Text; matches: Array<{ index: number; length: number }> }> = [];
+  let newLength = 0;
+
   for (const textNode of textNodes) {
-    if (!textNode.textContent) continue;
-
-    let text = textNode.textContent;
+    const text = textNode.data;
+    newLength += text.length;
     const matches: Array<{ index: number; length: number }> = [];
-    let match: RegExpExecArray | null;
 
-    while ((match = regex.exec(text)) !== null) {
-      if (!isValidMatch(text, match, rule)) continue;
+    // matchAll moves on past an empty match, which exec finds again for ever.
+    for (const match of text.matchAll(regex)) {
+      if (!match[0] || !isValidMatch(text, match, rule)) continue;
       matches.push({ index: match.index, length: match[0].length });
+      newLength += rule.replacement.length - match[0].length;
     }
 
-    if (matches.length === 0) continue;
+    if (matches.length > 0) edits.push({ textNode, matches });
+  }
 
-    for (let i = matches.length - 1; i >= 0; i--) {
-      const m = matches[i]!;
-      text = text.slice(0, m.index) + rule.replacement + text.slice(m.index + m.length);
+  if (newLength > maxLength) {
+    console.warn(`Proofread rule ${rule.id} skipped: it makes the section too long`);
+    return;
+  }
+
+  for (const { textNode, matches } of edits) {
+    const text = textNode.data;
+    let newText = '';
+    let end = 0;
+    for (const m of matches) {
+      newText += text.slice(end, m.index) + rule.replacement;
+      end = m.index + m.length;
     }
-
-    textNode.textContent = text;
+    textNode.data = newText + text.slice(end);
   }
 }
 
@@ -269,15 +297,17 @@ export const proofreadTransformer: Transformer = {
       library: processed.filter((r) => r.scope === 'library'),
     };
 
-    const ordered = [...byScope.selection, ...byScope.book, ...byScope.library];
+    for (const rule of byScope.selection) {
+      if (inThisSection(rule, ctx)) applyReplacementSingle(doc, rule);
+    }
 
-    for (const rule of ordered) {
-      if (rule.scope === 'selection' && !inThisSection(rule, ctx)) continue;
-      if (rule.scope === 'selection') {
-        applyReplacementSingle(doc, rule);
-      } else {
-        applyReplacementMulti(textNodes, rule);
-      }
+    // Measured after the selection rules: each replaces one place, so they can't
+    // multiply the text.
+    const length = textNodes.reduce((sum, node) => sum + node.length, 0);
+    const maxLength = length + Math.max(length, MIN_GROWTH_LIMIT);
+
+    for (const rule of [...byScope.book, ...byScope.library]) {
+      applyReplacementMulti(textNodes, rule, maxLength);
     }
 
     return new XMLSerializer().serializeToString(doc);

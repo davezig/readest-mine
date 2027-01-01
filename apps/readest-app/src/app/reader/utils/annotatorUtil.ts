@@ -8,11 +8,13 @@ import {
   HighlightStyle,
   ViewSettings,
 } from '@/types/book';
+import { isRTLText } from '@/services/rsvp/utils';
 import { uniqueId } from '@/utils/misc';
 import { nextBooknoteStamp } from '@/utils/booknoteStamp';
 import { SystemSettings } from '@/types/settings';
 import { FoliateView, NOTE_PREFIX } from '@/types/view';
 import { Point, snapRangeToWords } from '@/utils/sel';
+import { isWebKitEngine } from '@/utils/ua';
 import { toWindowPoint } from './crossDocSelection';
 import {
   isSyntheticGlobalValue,
@@ -160,12 +162,17 @@ export function getHandlePositionsFromRange(
   // The PDF page iframe is often scaled to fit the screen. getClientRects()
   // returns coordinates in the iframe's unscaled CSS space; use the inverse
   // transform from the selection drag hit-testing path to position both handles.
+  // Right-to-left text starts at its right. The letters at the two ends decide:
+  // an English word in an Arabic line still runs from left to right.
+  const text = range.toString();
+  const isStartRtl = isRTLText(text.match(/\p{L}/u)?.[0] ?? '');
+  const isEndRtl = isRTLText(text.match(/\p{L}(?=\P{L}*$)/u)?.[0] ?? '');
   const startPoint = {
-    x: isVertical ? firstRect.right : firstRect.left,
+    x: isVertical || isStartRtl ? firstRect.right : firstRect.left,
     y: firstRect.top,
   };
   const endPoint = {
-    x: isVertical ? lastRect.left : lastRect.right,
+    x: isVertical || isEndRtl ? lastRect.left : lastRect.right,
     y: lastRect.bottom,
   };
   // Popup/paragraph ranges may live in the host document, already in viewport space.
@@ -244,6 +251,15 @@ export function buildRangeFromPoints(
   }
   return null;
 }
+
+/**
+ * Whether a section is loaded, so that a mark can be drawn on it. `primaryIndex`
+ * is one section: a two-page spread and a scrolled book show others beside it.
+ */
+export const isSectionLoaded = (
+  view: FoliateView | null,
+  index: number | null,
+): view is FoliateView => !!view?.renderer.getContents().some((content) => content.index === index);
 
 /**
  * Remove any overlays drawn for a BookNote from the given view.
@@ -358,6 +374,9 @@ export type OverlayStyle = HighlightStyle | 'strikethrough' | 'outline';
  * with, going back to light stayed broken until reload (#5667). One mask
  * inverts both themes, so it must not follow the theme at all.
  *
+ * WebKit can drop the blend, which left the mask as a white box over the text.
+ * It gets a gray that reads as a tint in both themes (getOverlayerBlendMode).
+ *
  * The remaining styles are stroked without a blend mode and take the theme ink.
  */
 export function getAnnotationOverlayColor<T extends string | undefined>(
@@ -366,7 +385,7 @@ export function getAnnotationOverlayColor<T extends string | undefined>(
   { isBwEink, isDarkMode }: { isBwEink: boolean; isDarkMode: boolean },
 ): T | string {
   if (!isBwEink) return hexColor;
-  if (style === 'highlight') return '#ffffff';
+  if (style === 'highlight') return isWebKitEngine() ? '#808080' : '#ffffff';
   return isDarkMode ? '#ffffff' : '#000000';
 }
 
@@ -385,6 +404,17 @@ export function decideAnnotationDraw(
   if (style === 'highlight') return 'highlight';
   if (style === 'underline' || style === 'squiggly') return style;
   return 'none';
+}
+
+/** The writing mode of the text a range starts in, or undefined where the document has no layout. */
+export function getRangeWritingMode(doc: Document, range: Range): string | undefined {
+  const node = range.startContainer;
+  const element = node.nodeType === 1 ? (node as Element) : node.parentElement;
+  return (element && doc.defaultView?.getComputedStyle(element).writingMode) || undefined;
+}
+
+export function isVerticalWritingMode(writingMode: string | undefined): boolean {
+  return writingMode === 'vertical-rl' || writingMode === 'vertical-lr';
 }
 
 /**

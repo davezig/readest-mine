@@ -46,7 +46,7 @@ vi.mock('@/store/themeStore', () => ({
   getThemeCode: () => ({}),
 }));
 vi.mock('@/store/customFontStore', () => ({
-  useCustomFontStore: () => ({ getLoadedFonts: () => [] }),
+  useCustomFontStore: () => ({ getLoadedFonts: () => [], loadUsedFonts: async () => {} }),
 }));
 vi.mock('@/app/reader/hooks/useFoliateEvents', () => ({ useFoliateEvents: () => {} }));
 vi.mock('@/app/reader/utils/footnoteHeuristics', () => ({
@@ -54,16 +54,19 @@ vi.mock('@/app/reader/utils/footnoteHeuristics', () => ({
   linksToDeclaredNote: () => false,
   isLinkTargetVisible: () => true,
 }));
+vi.mock('@/app/reader/utils/transientHighlight', () => ({ showTransientHighlight: () => {} }));
 vi.mock('@/app/reader/utils/annotatorUtil', () => ({
   drawAnnotationOverlay: () => {},
   getHighlightColorLabel: (color: string) => color,
 }));
 vi.mock('@/utils/style', () => ({
   applyLinkHitArea: () => {},
+  applyTranslationStyle: () => {},
   keepTextAlignment: () => {},
   getBaseFontFamily: () => 'serif',
   getBaseFontSize: () => 16,
   getStyles: () => '',
+  getTextStrokeWidth: () => '0em',
   getFootnoteStyles: () => '',
   getThemeCode: () => ({ bg: '#fff', fg: '#000' }),
 }));
@@ -83,12 +86,17 @@ vi.mock('foliate-js/footnotes.js', () => {
   }
   return { FootnoteHandler };
 });
+// Layout only: the X-Ray's names (#8227) bring in stores this event mock can't serve.
+vi.mock('@/app/reader/hooks/useXRayNames', () => ({ useXRayNames: () => {} }));
+
 vi.mock('@/utils/event', () => ({
   eventDispatcher: {
     on: (name: string, cb: (e: CustomEvent) => void) => {
       if (name === 'footnote-popup') h.dispatchFootnote = (detail) => cb({ detail } as CustomEvent);
     },
     off: () => {},
+    onSync: () => {},
+    offSync: () => {},
     dispatch: () => {},
   },
 }));
@@ -141,7 +149,6 @@ const openToolbarOver = (rect: DOMRect) => {
   render(
     <AnnotationPopup
       bookKey='book-1'
-      dir='ltr'
       isVertical={false}
       buttons={[
         {

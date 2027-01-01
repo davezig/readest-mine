@@ -6,7 +6,9 @@ import { parseSSMLMarks } from '@/utils/ssml';
 import { stubTranslation as _ } from '@/utils/misc';
 import { TTSCapabilities, TTSClient, TTSMessageEvent } from './TTSClient';
 import { TTSGranularity, TTSMark, TTSVoice, TTSVoicesGroup } from './types';
+import { getSpokenText } from './spokenText';
 import { TTSUtils } from './TTSUtils';
+import { offersVoice } from './voiceGroups';
 import { TTSController } from './TTSController';
 
 type TTSEventPayload = {
@@ -132,14 +134,18 @@ export class NativeTTSClient implements TTSClient {
       const voiceId = await this.getVoiceIdFromLang(voiceLang);
       this.#currentVoiceId = voiceId;
       this.#speakingLang = voiceLang;
-      await this.setVoice(voiceId);
+      if (mark.voice && offersVoice(await this.getVoices(voiceLang), mark.voice)) {
+        await invoke('plugin:native-tts|set_voice', { payload: { voice: mark.voice } });
+      } else {
+        await this.setVoice(voiceId);
+      }
     }
     if (signal.aborted) return;
     const pendingEvents: TTSEventPayload[] = [];
     this.#pendingSpeakEvents.add(pendingEvents);
     try {
       const result = await invoke<{ utteranceId: string }>('plugin:native-tts|speak', {
-        payload: { text: mark.text, preload },
+        payload: { text: getSpokenText(mark.text, voiceLang)?.text ?? mark.text, preload },
       });
 
       const utteranceId = result.utteranceId;
@@ -232,13 +238,15 @@ export class NativeTTSClient implements TTSClient {
   async *speak(ssml: string, signal: AbortSignal, preload: boolean = false) {
     const { marks } = parseSSMLMarks(ssml, this.#primaryLang);
 
-    for (const mark of marks) {
+    for (const [i, mark] of marks.entries()) {
       if (!preload) this.controller?.dispatchSpeakMark(mark);
       for await (const ev of this.speakMark(mark, preload, signal)) {
         if (signal.aborted) {
           yield { code: 'error', message: 'Aborted' } as TTSMessageEvent;
           return;
         }
+        // The sentence goes on in its next part.
+        if (ev.code === 'end' && marks[i + 1]?.name === mark.name) continue;
         yield ev;
       }
     }
@@ -305,11 +313,13 @@ export class NativeTTSClient implements TTSClient {
       const result = await invoke<{ voices: TTSVoice[] }>('plugin:native-tts|get_all_voices');
       // Match Web Speech's Apple voice-family exclusions. iOS also exposes
       // novelty and legacy Eloquence voices through the native API.
-      this.#voices = result.voices.filter(
-        (voice) =>
-          !voice.id.startsWith('com.apple.eloquence.') &&
-          !voice.id.startsWith('com.apple.speech.synthesis.voice.'),
-      );
+      this.#voices = result.voices
+        .filter(
+          (voice) =>
+            !voice.id.startsWith('com.apple.eloquence.') &&
+            !voice.id.startsWith('com.apple.speech.synthesis.voice.'),
+        )
+        .map((voice) => ({ ...voice, lang: TTSUtils.normalizeVoiceLang(voice.lang) }));
       return this.#voices;
     } catch (error) {
       console.error('Failed to get all voices:', error);

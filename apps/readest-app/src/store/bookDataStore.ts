@@ -1,9 +1,13 @@
 import { create } from 'zustand';
 import { useShallow } from 'zustand/react/shallow';
+import { emit, listen } from '@tauri-apps/api/event';
+import { getCurrentWindow } from '@tauri-apps/api/window';
 import { SystemSettings } from '@/types/settings';
+import { AppService } from '@/types/system';
 import { Book, BookConfig, BookFormat, BookNote } from '@/types/book';
-import { EnvConfigType } from '@/services/environment';
+import { EnvConfigType, isTauriAppPlatform } from '@/services/environment';
 import { BookDoc } from '@/libs/document';
+import { recordPurge } from '@/services/deletedDownload';
 import { useLibraryStore } from './libraryStore';
 
 // Throttle library.json writes triggered by per-book saveConfig.
@@ -21,29 +25,56 @@ import { useLibraryStore } from './libraryStore';
 // The library array itself is updated immutably via setLibrary on every save
 // (see `setLibrary(newLibrary)` below) so in-memory state and zustand
 // subscribers see the change immediately. Disk persistence can be deferred:
-// progress is also stored in each book's own config.json (which we still
-// write every time), so even if the app dies between throttle ticks the
-// shelf will reconstruct correct progress from those per-book files on
-// next launch.
+// the position is also stored in the book's own config.json, which we still
+// write every time, so an app that dies between two saves only shows older
+// progress on the shelf until the book is opened again.
 //
-// LIBRARY_SAVE_THROTTLE_MS=30s: long enough to collapse a swipe burst into a
-// single IPC, short enough that a user who closes the book within half a
-// minute still sees the shelf update without a follow-up flush. Force-flush
-// happens via flushPendingLibrarySave() on hook unmount + window blur.
-const LIBRARY_SAVE_THROTTLE_MS = 30_000;
+// A save writes the whole library twice, 8 MB for some 2,900 books. At one
+// every 30 s, an hour of reading or Read Aloud wrote about 1 GB, which iOS
+// reports as excessive (#9862). So it waits minutes, and
+// flushPendingLibrarySave() writes it when the book closes and when the app is
+// hidden (useProgressAutoSave).
+const LIBRARY_SAVE_THROTTLE_MS = 5 * 60_000;
 let librarySaveTimeoutId: ReturnType<typeof setTimeout> | null = null;
-let librarySaveAppService: { saveLibraryBooks: (books: Book[]) => Promise<void> } | null = null;
-const scheduleLibrarySave = (appService: {
-  saveLibraryBooks: (books: Book[]) => Promise<void>;
-}) => {
+type LibrarySaver = Pick<AppService, 'saveLibraryBooks'>;
+let librarySaveAppService: LibrarySaver | null = null;
+// The books read since the last save. One deleted meanwhile in another window
+// or tab stays deleted, and is dropped from this one's copy of the library, so
+// no later save brings it back either.
+let readSinceLibrarySave = new Set<string>();
+// The tombstones of those. Purging clears the progress of the row and removes
+// the config; any other delete keeps the config for when the book comes back.
+const deletedWhileReading = new Map<string, Book>();
+const letGoOfDeletedBook = (tombstone: Book) => {
+  const { library, setLibrary } = useLibraryStore.getState();
+  setLibrary(library.filter((book) => book.hash !== tombstone.hash));
+  // A purge stays one: a save that read the disk before it found only a delete.
+  const purged = deletedWhileReading.get(tombstone.hash);
+  if (purged?.progress === null && (tombstone.deletedAt ?? 0) <= purged.deletedAt!) return;
+  deletedWhileReading.set(tombstone.hash, tombstone);
+};
+const saveLibraryAfterReading = async (appService: LibrarySaver) => {
+  const hashes = readSinceLibrarySave;
+  readSinceLibrarySave = new Set();
+  try {
+    await appService.saveLibraryBooks(useLibraryStore.getState().library, {
+      reading: { hashes, onDeleted: letGoOfDeletedBook },
+    });
+  } catch (err) {
+    // Still to be saved: without another page turn nothing else would try again.
+    for (const hash of hashes) readSinceLibrarySave.add(hash);
+    scheduleLibrarySave(appService);
+    throw err;
+  }
+};
+const scheduleLibrarySave = (appService: LibrarySaver) => {
   librarySaveAppService = appService;
   if (librarySaveTimeoutId != null) return;
   librarySaveTimeoutId = setTimeout(() => {
     librarySaveTimeoutId = null;
     const svc = librarySaveAppService;
     if (!svc) return;
-    const { library } = useLibraryStore.getState();
-    svc.saveLibraryBooks(library).catch((err) => {
+    saveLibraryAfterReading(svc).catch((err) => {
       console.warn('Throttled library save failed:', err);
     });
   }, LIBRARY_SAVE_THROTTLE_MS);
@@ -52,8 +83,7 @@ export const flushPendingLibrarySave = async () => {
   if (librarySaveTimeoutId == null || !librarySaveAppService) return;
   clearTimeout(librarySaveTimeoutId);
   librarySaveTimeoutId = null;
-  const { library } = useLibraryStore.getState();
-  await librarySaveAppService.saveLibraryBooks(library);
+  await saveLibraryAfterReading(librarySaveAppService);
 };
 
 export interface BookData {
@@ -65,6 +95,8 @@ export interface BookData {
   bookDoc: BookDoc | null;
   /* Format the document parsed as; differs from book.format for streamed stubs */
   docFormat?: BookFormat;
+  /* The file an EPUB opened from, for what its opens keep (AppService.getBookFileStamp) */
+  fileStamp?: string | null;
   isFixedLayout: boolean;
 }
 
@@ -152,13 +184,20 @@ export const useBookDataStore = create<BookDataState>((set, get) => ({
     const { library, hashIndex, setLibrary } = useLibraryStore.getState();
     const hash = bookKey.split('-')[0]!;
     const idx = hashIndex.get(hash);
-    if (idx === undefined) return;
+    const now = Date.now();
+    if (idx === undefined) {
+      const deleted = deletedWhileReading.get(hash);
+      if (deleted && deleted.progress !== null) {
+        get().setConfig(bookKey, { updatedAt: now });
+        await appService.saveBookConfig(deleted, { ...config, updatedAt: now }, settings);
+      }
+      return;
+    }
 
     // Immutably move the book to the front of the library with updated
     // progress and timestamps. We do NOT mutate the existing book object or
     // the existing library array — Zustand subscribers see fresh references
     // and the visibleLibrary cache stays in sync via setLibrary's full update.
-    const now = Date.now();
     const original = library[idx]!;
     const updatedBook: Book = {
       ...original,
@@ -167,6 +206,9 @@ export const useBookDataStore = create<BookDataState>((set, get) => ({
       downloadedAt: original.downloadedAt || now,
     };
     const newLibrary = [updatedBook, ...library.slice(0, idx), ...library.slice(idx + 1)];
+    // Before the stamped row is in the library, where a save another open book
+    // scheduled can pick it up.
+    readSinceLibrarySave.add(hash);
     setLibrary(newLibrary);
 
     // Refresh updatedAt immutably via the store rather than mutating the
@@ -178,6 +220,8 @@ export const useBookDataStore = create<BookDataState>((set, get) => ({
     // settings + booknotes) and is the source of truth used by sync to
     // reconstruct the shelf if library.json is missing or stale.
     await appService.saveBookConfig(updatedBook, configToSave, settings);
+    // Marked again: another book's save may have used the mark up meanwhile.
+    readSinceLibrarySave.add(hash);
     // Library JSON write: throttled (see scheduleLibrarySave docs) so a
     // burst of saveConfig calls during reading doesn't fire IPC on every
     // page turn.
@@ -249,3 +293,26 @@ export const useBookConfig = (
       return rest;
     }),
   );
+
+const BOOK_PURGED_EVENT = 'book-purged';
+
+/**
+ * Tells the other windows that a book's folder is gone. One that has the book
+ * open would save the reading back into it, or fail to and never close. Any of
+ * them would save its row back after Delete All Books empties the library.
+ */
+export const broadcastBookPurge = (bookHash: string) =>
+  emit(BOOK_PURGED_EVENT, { bookHash, sourceLabel: getCurrentWindow().label });
+
+// The Tauri static export also loads this module in Node, where there is no window.
+if (isTauriAppPlatform() && typeof window !== 'undefined') {
+  listen<{ bookHash: string; sourceLabel: string }>(BOOK_PURGED_EVENT, ({ payload }) => {
+    const { bookHash, sourceLabel } = payload;
+    // The window that purged the book still has its tombstone to save.
+    if (sourceLabel === getCurrentWindow().label) return;
+    recordPurge(bookHash);
+    const { getBookByHash } = useLibraryStore.getState();
+    const book = getBookByHash(bookHash) ?? deletedWhileReading.get(bookHash);
+    if (book) letGoOfDeletedBook({ ...book, progress: null, deletedAt: Date.now() });
+  }).catch((err) => console.warn('Failed to listen for purged books', err));
+}

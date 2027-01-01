@@ -118,6 +118,28 @@ describe('OpenAICompatibleSpeechProvider', () => {
     ]);
   });
 
+  it("reads a voice's stated gender from /audio/voices and falls back to Kokoro prefixes", async () => {
+    fetchMock.mockResolvedValue(
+      Response.json({
+        voices: [
+          { id: 'v-f', name: 'Narrator F', lang: 'zh-CN', gender: 'female' },
+          { id: 'v-m', name: 'Narrator M', lang: 'zh-CN', gender: ' MALE ' },
+          { id: 'v-u', name: 'Unknown', lang: 'zh-CN', gender: 'other' },
+          { id: 'af_override', name: 'Override', gender: 'male' },
+          { id: 'af_fallback', name: 'Fallback', gender: 123 },
+        ],
+      }),
+    );
+    const voices = await provider.getAllVoices();
+    expect(voices.map((v) => [v.id, v.gender])).toEqual([
+      ['s1:v-f', 'female'],
+      ['s1:v-m', 'male'],
+      ['s1:v-u', undefined],
+      ['s1:af_override', 'male'],
+      ['s1:af_fallback', 'female'],
+    ]);
+  });
+
   it("shows a listed voice's name but speaks with its id", async () => {
     fetchMock.mockResolvedValueOnce(
       Response.json({
@@ -320,6 +342,75 @@ describe('OpenAICompatibleSpeechProvider', () => {
     const pending = provider.synthesize(req('s1:nova'), live.signal);
     live.abort();
     await expect(pending).rejects.toThrow('Aborted');
+  });
+
+  it('sends custom headers with each request, over the one made from the API key', async () => {
+    services = [service({ customHeaders: { 'X-Tenant': 'books', authorization: 'Token abc' } })];
+    fetchMock.mockImplementation(async (url: string) =>
+      url.endsWith('/voices') ? Response.json({ voices: ['nova'] }) : audioResponse(),
+    );
+    await provider.getAllVoices();
+    await provider.synthesize(req('s1:nova'), new AbortController().signal);
+    const headers = fetchMock.mock.calls.map(([, init]) => new Headers(init.headers));
+    expect(headers.map((h) => h.get('x-tenant'))).toEqual(['books', 'books']);
+    expect(headers.map((h) => h.get('authorization'))).toEqual(['Token abc', 'Token abc']);
+  });
+
+  it('asks for the voices again once the headers change', async () => {
+    fetchMock.mockImplementation(async (_url: string, init: RequestInit) =>
+      Response.json({ voices: [new Headers(init.headers).get('x-tenant') ?? 'none'] }),
+    );
+    const names = async (customHeaders?: Record<string, string>) => {
+      services = [service({ customHeaders })];
+      return (await provider.getAllVoices()).map((v) => v.name);
+    };
+    expect(await names()).toEqual(['none']);
+    expect(await names({ 'X-Tenant': 'a' })).toEqual(['a']);
+    expect(await names({ 'X-Tenant': 'b' })).toEqual(['b']);
+    expect(await names({ 'X-Tenant': 'b' })).toEqual(['b']);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  // MOSS TTS takes the voice as `voice_id` (#9920).
+  it('sends the extra request fields, with the voice under another name', async () => {
+    services = [
+      service({
+        extraBody: '{"voice": null, "voice_id": "{{voice}}", "delivery_method": "audio"}',
+      }),
+    ];
+    fetchMock.mockImplementation(async () => audioResponse());
+    for (const voice of ['v-1', 'v-2']) {
+      await provider.synthesize(req(`s1:${voice}`), new AbortController().signal);
+    }
+    expect(fetchMock.mock.calls.map(([, init]) => JSON.parse(init.body))).toEqual(
+      ['v-1', 'v-2'].map((voice_id) => ({
+        model: 'gpt-4o-mini-tts',
+        input: 'Hello there.',
+        voice_id,
+        response_format: 'mp3',
+        delivery_method: 'audio',
+      })),
+    );
+  });
+
+  it.each([
+    'https://api.xiaomimimo.com/v1',
+    'https://api.fish.audio/v1',
+    'https://api.elevenlabs.io/v1',
+  ])('sends the extra request fields to %s too', async (baseUrl) => {
+    services = [service({ baseUrl, extraBody: '{"seed": 7}' })];
+    fetchMock.mockImplementation(async () => new Response('', { status: 500 }));
+    await provider.synthesize(req('s1:v'), new AbortController().signal).catch(() => {});
+    expect(JSON.parse(fetchMock.mock.calls[0]![1].body)).toMatchObject({ seed: 7 });
+  });
+
+  it('caches the audio of other extra request fields apart', () => {
+    const scope = () => provider.cacheScope(req('s1:nova'));
+    const plain = scope();
+    services = [service({ extraBody: '{"speed": 1.2}' })];
+    const fast = scope();
+    services = [service({ extraBody: '{"speed": 0.8}' })];
+    expect(new Set([plain, fast, scope()]).size).toBe(3);
   });
 
   it('scopes the audio cache to the settings that change the audio', () => {

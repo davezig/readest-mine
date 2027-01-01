@@ -8,6 +8,8 @@ use crate::models::*;
 
 #[cfg(target_os = "ios")]
 tauri::ios_plugin_binding!(init_plugin_native_bridge);
+#[cfg(target_os = "ios")]
+tauri::swift_rs::swift!(pub(crate) fn register_background_refresh());
 
 // initializes the Kotlin or Swift plugin classes
 pub fn init<R: Runtime, C: DeserializeOwned>(
@@ -651,6 +653,38 @@ impl<R: Runtime> NativeBridge<R> {
     pub fn set_reading_widget_catalog(&self, payload: ReadingWidgetCatalog) -> crate::Result<()> {
         self.0
             .run_mobile_plugin("set_reading_widget_catalog", payload)
+            .map_err(Into::into)
+    }
+}
+
+/// Foldable outer screen (Android only; iOS has no implementation). See `cover_screen.rs`.
+impl<R: Runtime> NativeBridge<R> {
+    pub fn get_cover_screen_status(
+        &self,
+    ) -> crate::Result<crate::cover_screen::CoverScreenStatusResponse> {
+        self.0
+            .run_mobile_plugin("get_cover_screen_status", ())
+            .map_err(Into::into)
+    }
+
+    pub fn set_cover_screen_book(
+        &self,
+        payload: crate::cover_screen::SetCoverScreenBookRequest,
+    ) -> crate::Result<()> {
+        self.0
+            .run_mobile_plugin("set_cover_screen_book", payload)
+            .map_err(Into::into)
+    }
+
+    pub fn start_cover_screen(&self) -> crate::Result<()> {
+        self.0
+            .run_mobile_plugin("start_cover_screen", ())
+            .map_err(Into::into)
+    }
+
+    pub fn stop_cover_screen(&self) -> crate::Result<()> {
+        self.0
+            .run_mobile_plugin("stop_cover_screen", ())
             .map_err(Into::into)
     }
 }

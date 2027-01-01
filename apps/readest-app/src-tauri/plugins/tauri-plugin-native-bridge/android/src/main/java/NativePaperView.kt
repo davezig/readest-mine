@@ -16,12 +16,15 @@ import android.os.HandlerThread
 import android.os.Looper
 import android.view.Surface
 import android.view.TextureView
+import android.view.View
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.roundToInt
 
 /** A native GL scene in a separate window: Activity PixelCopy never sees it. */
-internal class NativePaperView(context: Context) : TextureView(context), TextureView.SurfaceTextureListener {
+internal class NativePaperView(context: Context) : TextureView(context), TextureView.SurfaceTextureListener, PaperSurface {
+    override val host: View get() = this
     private val thread = HandlerThread("ReadestPaperGL").apply { start() }
     private val worker = Handler(thread.looper)
     private val main = Handler(Looper.getMainLooper())
@@ -36,8 +39,11 @@ internal class NativePaperView(context: Context) : TextureView(context), Texture
     private val mesh = NativePaperMesh()
     private val buffer = ByteBuffer.allocateDirect(8192 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
     private val queued = AtomicBoolean(false)
+    /** When the last two poses were drawn, on the main thread. */
+    private var drawnBefore = 0L
+    private var drawn = 0L
     private val bitmaps = java.util.Collections.newSetFromMap(java.util.concurrent.ConcurrentHashMap<Bitmap, Boolean>())
-    var onFailure: ((Exception) -> Unit)? = null
+    override var onFailure: ((Exception) -> Unit)? = null
     private var program = 0
     private var pageUniform = 0
     private var textureUniform = 0
@@ -67,10 +73,13 @@ internal class NativePaperView(context: Context) : TextureView(context), Texture
     private val flipFrame = FloatArray(PageFlipModel.FRAME_SIZE)
     private val flipDraw = FloatArray(PageFlipModel.FRAME_SIZE)
     @Volatile private var flipMode = false
+    private var edgeProgram = 0
+    private val edgeWidth = (PageSlide.SHADOW_DP * resources.displayMetrics.density).roundToInt()
+    private var sliding = false
     /** Each page's paper colour, shown on the back of a flipped sheet. */
     private val paperColors = java.util.concurrent.ConcurrentHashMap<String, Int>()
     /** Page Flip needs GLSL ES 3.00; without it the scene curls. */
-    val supportsFlip get() = flipProgram != 0
+    override val supportsFlip get() = flipProgram != 0
 
     init {
         isOpaque = false
@@ -94,17 +103,19 @@ internal class NativePaperView(context: Context) : TextureView(context), Texture
     }
 
     /** Upload a valid keyed bitmap, recycle its pixels, and retain at most three textures. */
-    fun upload(key: String, bitmap: Bitmap, valid: () -> Boolean, done: (Boolean, List<String>, Exception?) -> Unit) {
+    override fun upload(key: String, bitmap: Bitmap, valid: () -> Boolean, done: (Boolean, List<String>, Exception?) -> Unit) {
         if (dead) { bitmap.recycle(); done(false, emptyList(), IllegalStateException("Paper surface disposed")); return }
         bitmaps.add(bitmap)
         execute {
             var accepted = false
+            var provisional = 0
             val error = try {
                 if (valid()) {
                     // A replacement goes into a new texture, so a request that
                     // turns stale cannot take the resident page with it.
                     val id = IntArray(1).also { GL.glGenTextures(1, it, 0) }[0]
-                    GL.glBindTexture(GL.GL_TEXTURE_2D, id)
+                    provisional = id
+                    GL.glBindTexture(GL.GL_TEXTURE_2D, provisional)
                     GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MIN_FILTER, GL.GL_LINEAR)
                     GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MAG_FILTER, GL.GL_LINEAR)
                     GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_WRAP_S, GL.GL_CLAMP_TO_EDGE)
@@ -113,10 +124,12 @@ internal class NativePaperView(context: Context) : TextureView(context), Texture
                     GLUtils.texImage2D(GL.GL_TEXTURE_2D, 0, bitmap, 0)
                     check(GL.glGetError() == GL.GL_NO_ERROR) { "Cannot upload native page texture" }
                     if (!valid()) {
-                        GL.glDeleteTextures(1, intArrayOf(id), 0)
+                        GL.glDeleteTextures(1, intArrayOf(provisional), 0)
+                        provisional = 0
                     } else {
                         textures.remove(key)?.let { GL.glDeleteTextures(1, intArrayOf(it), 0) }
-                        textures[key] = id
+                        textures[key] = provisional
+                        provisional = 0
                         while (textures.size > 3) {
                             val oldest = textures.keys.firstOrNull { it != current && it != destination } ?: break
                             val old = textures.remove(oldest)!!
@@ -126,7 +139,10 @@ internal class NativePaperView(context: Context) : TextureView(context), Texture
                     }
                 }
                 null
-            } catch (e: Exception) { e }
+            } catch (e: Exception) {
+                if (provisional != 0) GL.glDeleteTextures(1, intArrayOf(provisional), 0)
+                e
+            }
             finally { bitmap.recycle(); bitmaps.remove(bitmap) }
             paperColors.keys.retainAll(textures.keys)
             val keys = textures.keys.toList()
@@ -135,18 +151,21 @@ internal class NativePaperView(context: Context) : TextureView(context), Texture
     }
 
     /** Select the resident source and destination textures and draw the initial pose. */
-    fun scene(from: String, to: String, forwards: Boolean, mirrored: Boolean,
-              p: Float, y: Float, spreadColumns: Int, done: (Exception?) -> Unit) {
+    override fun scene(from: String, to: String, forwards: Boolean, mirrored: Boolean,
+              p: Float, y: Float, spreadColumns: Int, slide: Boolean, done: (Exception?) -> Unit) {
         report(done) {
             check(textures.containsKey(from) && textures.containsKey(to)) { "Native page textures are not ready" }
+            // Used last, so [upload] drops the page farther from the reader than these two.
+            for (key in arrayOf(from, to)) textures[key] = textures.remove(key)!!
             current = from; destination = to; forward = forwards; rtl = mirrored; columns = spreadColumns
+            sliding = slide
             progress = p; grabY = y
             render()
         }
     }
 
     /** Hand over the latest [PageFlipModel.frame], or null to curl this scene. */
-    fun setFlip(frame: FloatArray?) {
+    override fun setFlip(frame: FloatArray?) {
         if (frame == null) { flipMode = false; return }
         synchronized(flipFrame) { frame.copyInto(flipFrame) }
         flipMode = true
@@ -156,11 +175,15 @@ internal class NativePaperView(context: Context) : TextureView(context), Texture
     fun draw(p: Float, y: Float, done: ((Exception?) -> Unit)? = null) {
         progress = p.coerceIn(0f, 1f); grabY = y
         if (done != null) { report(done) { render() }; return }
+        drawnBefore = drawn; drawn = System.nanoTime()
         if (queued.compareAndSet(false, true)) execute { queued.set(false); render() }
     }
+    override fun draw(p: Float, y: Float) = draw(p, y, null)
+    // An image stamped after a pose was drawn shows that pose or a newer one.
+    override val behind get() = (surfaceTexture?.timestamp ?: 0L) < drawnBefore
 
     /** A swap submission is not yet an image acquired by TextureView. */
-    fun drawPresented(p: Float, y: Float, done: (Exception?) -> Unit) {
+    override fun drawPresented(p: Float, y: Float, done: (Exception?) -> Unit) {
         check(presentation == null) { "A native paper frame is still awaiting presentation" }
         val frame = PresentedFrame(done)
         presentation = frame
@@ -185,7 +208,7 @@ internal class NativePaperView(context: Context) : TextureView(context), Texture
     }
 
     /** Invalidate an old frame callback so it cannot complete a replacement submission. */
-    fun discardPresentation() { presentation = null }
+    override fun discardPresentation() { presentation = null }
 
     /** Confirm the hardware layer acquired this request's timestamp before completing it. */
     private fun acknowledgePresentation(frame: PresentedFrame) {
@@ -198,7 +221,7 @@ internal class NativePaperView(context: Context) : TextureView(context), Texture
     }
 
     /** Evict obsolete textures, optionally preserving both sheets of the active scene. */
-    fun clear(preserveScene: Boolean) {
+    override fun clear(preserveScene: Boolean) {
         execute {
             val removed = textures.filterKeys { !preserveScene || (it != current && it != destination) }
             for ((key, id) in removed) { GL.glDeleteTextures(1, intArrayOf(id), 0); textures.remove(key) }
@@ -207,7 +230,7 @@ internal class NativePaperView(context: Context) : TextureView(context), Texture
     }
 
     /** Remove a captured texture only if its request is still the latest owner of that key. */
-    fun drop(key: String, valid: () -> Boolean, done: () -> Unit) {
+    override fun drop(key: String, valid: () -> Boolean, done: () -> Unit) {
         execute {
             if (valid()) textures.remove(key)?.let { GL.glDeleteTextures(1, intArrayOf(it), 0) }
             main.post { done() }
@@ -273,6 +296,22 @@ internal class NativePaperView(context: Context) : TextureView(context), Texture
         GL.glUseProgram(program)
     }
 
+    /** Draw the leaving page and its edge's shadow over the page beneath, moved by the viewport. */
+    private fun drawSlide() {
+        val left = forward != rtl
+        // Whole pixels, so the moving text stays as sharp as the page.
+        val shift = (pixelsWide * progress).roundToInt()
+        drawPage(destination, 0f, 0.5f)
+        GL.glViewport(if (left) pixelsWide - shift else shift - edgeWidth, 0, edgeWidth, pixelsHigh)
+        GL.glUseProgram(edgeProgram)
+        GL.glUniform1f(GL.glGetUniformLocation(edgeProgram, "uAlpha"), PageSlide.shadowAlpha(pixelsWide - shift, edgeWidth))
+        GL.glUniform1f(GL.glGetUniformLocation(edgeProgram, "uMirror"), if (left) 0f else 1f)
+        drawQuad(edgeProgram)
+        GL.glUseProgram(program)
+        GL.glViewport(if (left) -shift else shift, 0, pixelsWide, pixelsHigh)
+        drawPage(current, 0f, 0.5f)
+    }
+
     private fun drawQuad(target: Int) {
         val position = GL.glGetAttribLocation(target, "aQuad")
         GL.glEnableVertexAttribArray(position)
@@ -308,11 +347,14 @@ internal class NativePaperView(context: Context) : TextureView(context), Texture
         val base = if (forward) destination else current
         val sheet = if (forward) current else destination
         val pose = if (forward) progress else 1f - progress
-        drawPage(base, 0f, 0.5f)
-        if (flipMode && flipProgram != 0 && columns < 2) drawFlip(sheet)
-        // A backward spread turn is the previous spread's forward turn, reversed.
-        else if (columns >= 2) drawPage(sheet, pose, grabY, columns, base)
-        else drawPage(sheet, pose, grabY)
+        if (sliding) drawSlide()
+        else {
+            drawPage(base, 0f, 0.5f)
+            if (flipMode && flipProgram != 0 && columns < 2) drawFlip(sheet)
+            // A backward spread turn is the previous spread's forward turn, reversed.
+            else if (columns >= 2) drawPage(sheet, pose, grabY, columns, base)
+            else drawPage(sheet, pose, grabY)
+        }
         check(EGLExt.eglPresentationTimeANDROID(display, eglSurface, stamp)) { "Cannot timestamp native paper frame" }
         check(EGL14.eglSwapBuffers(display, eglSurface)) { "Native paper frame could not be presented" }
     }
@@ -368,6 +410,7 @@ internal class NativePaperView(context: Context) : TextureView(context), Texture
             shadeAttribute = GL.glGetAttribLocation(program, "aShade")
             GL.glEnableVertexAttribArray(posAttribute); GL.glEnableVertexAttribArray(surfaceAttribute)
             GL.glEnableVertexAttribArray(shadeAttribute)
+            edgeProgram = link(EDGE_VERTEX, EDGE_FRAGMENT)
             if (es3) try {
                 shadowProgram = link(QUAD_VERTEX, SHADOW_FRAGMENT)
                 flipProgram = link(QUAD_VERTEX, FLIP_FRAGMENT)
@@ -405,7 +448,7 @@ internal class NativePaperView(context: Context) : TextureView(context), Texture
         display = EGL14.EGL_NO_DISPLAY; eglContext = EGL14.EGL_NO_CONTEXT; eglSurface = EGL14.EGL_NO_SURFACE
     }
     /** Stop presentation callbacks and enqueue final worker resource cleanup. */
-    fun dispose() {
+    override fun dispose() {
         dead = true
         discardPresentation()
         worker.post {
@@ -491,6 +534,16 @@ internal class NativePaperView(context: Context) : TextureView(context), Texture
               float spineShadow = exp(-abs(bookX) * 44.0) * min(0.07, uShadow.z * 0.32);
               color = vec4(0.0, 0.0, 0.0, clamp(castShadow + spineShadow, 0.0, 0.42));
             }
+        """
+        /** Slide's shadow, darkest where the quad meets the page: at its left, or its right if mirrored. */
+        private const val EDGE_VERTEX = """
+            attribute vec2 aQuad; uniform float uMirror; varying mediump float vNear;
+            void main() { vNear=mix(0.5-aQuad.x*0.5,0.5+aQuad.x*0.5,uMirror); gl_Position=vec4(aQuad,0.0,1.0); }
+        """
+        private const val EDGE_FRAGMENT = """
+            precision mediump float;
+            uniform float uAlpha; varying mediump float vNear;
+            void main() { gl_FragColor=vec4(0.0,0.0,0.0,uAlpha*vNear); }
         """
         private const val VERTEX = """
             attribute vec2 aPos; attribute vec3 aSurface; attribute float aShade;

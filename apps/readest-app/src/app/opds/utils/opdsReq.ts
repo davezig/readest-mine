@@ -43,8 +43,21 @@ const extractCredentialsFromURL = (
   return { url };
 };
 
+const isAppOrigin = (url: string): boolean => {
+  try {
+    return typeof window !== 'undefined' && new URL(url).origin === window.location.origin;
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * The web app reaches OPDS servers through its proxy, except on its own
+ * origin: a catalog self-hosted there is fetched directly, since the browser
+ * can reach it even when the server can't reach its own public URL (#8126).
+ */
 export const needsProxy = (url: string): boolean => {
-  return isWebAppPlatform() && url.startsWith('http');
+  return isWebAppPlatform() && url.startsWith('http') && !isAppOrigin(url);
 };
 
 const isOnHost = (url: string, domain: string): boolean => {
@@ -57,23 +70,18 @@ const isOnHost = (url: string, domain: string): boolean => {
 };
 
 /**
- * standardebooks.org answers web.readest.com's proxy with 403, but serves its
- * covers to browsers with `Access-Control-Allow-Origin: *`, so the web app
- * loads them directly. CachedImage requests them in CORS mode.
- */
-export const needsImageProxy = (url: string): boolean =>
-  needsProxy(url) && !isOnHost(url, 'standardebooks.org');
-
-/**
  * On iOS/macOS the webview serves the app from the secure `tauri://localhost`
  * origin, so a plain-http cover in an <img> is mixed content. WebKit's Local
  * Network Access rules only let it through when the host is an address WebKit
  * classifies as local (e.g. 192.168.x.x); a Tailscale 100.x address or any
  * hostname is blocked before a request is ever sent (#6637). Such images are
  * downloaded natively into the cache instead.
+ *
+ * So are the covers of standardebooks.org, which answers 403 to an image that
+ * is embedded in another site's page (`Sec-Fetch-Site: cross-site`).
  */
 export const needsNativeImageFetch = (url: string): boolean => {
-  return isTauriAppPlatform() && url.startsWith('http:');
+  return isTauriAppPlatform() && (url.startsWith('http:') || isOnHost(url, 'standardebooks.org'));
 };
 
 /**
@@ -257,6 +265,7 @@ export const probeAuth = async (
   useProxy = false,
   customHeaders: CustomHeaders = {},
   allowSelfSignedCert = false,
+  signal?: AbortSignal,
 ): Promise<string | null> => {
   const {
     url: cleanUrl,
@@ -265,24 +274,37 @@ export const probeAuth = async (
   } = extractCredentialsFromURL(url);
 
   const finalUsername = username || urlUsername;
-  const finalPassword = password || urlPassword;
+  const finalPassword = password || urlPassword || '';
   const normalizedCustomHeaders = normalizeCustomHeaders(customHeaders);
 
-  // No credentials provided, can't generate auth header
-  if (!finalUsername || !finalPassword) {
+  // No username, can't generate auth header. A password is optional: Standard
+  // Ebooks asks for an email address with the password left empty.
+  if (!finalUsername) {
     return null;
   }
 
-  const fetchURL = useProxy ? getProxiedURL(cleanUrl, false, normalizedCustomHeaders) : cleanUrl;
+  const proxied = useProxy && needsProxy(cleanUrl);
+  const fetchURL = proxied ? getProxiedURL(cleanUrl, false, normalizedCustomHeaders) : cleanUrl;
   const headers: Record<string, string> = withOriginSuppressed({
     'User-Agent': READEST_OPDS_USER_AGENT,
     Accept: 'application/atom+xml, application/xml, text/xml, */*',
-    ...(!useProxy ? normalizedCustomHeaders : {}),
+    ...(!proxied ? normalizedCustomHeaders : {}),
   });
 
   // Probe with HEAD request
   const fetch = isTauriAppPlatform() ? tauriFetch : window.fetch;
-  const res = await tlsFetch(fetch, fetchURL, { method: 'HEAD', headers }, allowSelfSignedCert);
+  signal?.throwIfAborted();
+  // Not `signal` itself: the HTTP plugin listens to it after the request is
+  // done, and an abort then fails where nobody can catch it.
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  signal?.addEventListener('abort', abort);
+  const res = await tlsFetch(
+    fetch,
+    fetchURL,
+    { method: 'HEAD', headers, signal: controller.signal },
+    allowSelfSignedCert,
+  ).finally(() => signal?.removeEventListener('abort', abort));
 
   // Check if authentication is required
   if (res.status === 401 || res.status === 403) {
@@ -374,7 +396,7 @@ export const fetchWithAuth = async (
   } = extractCredentialsFromURL(url);
 
   const finalUsername = username || urlUsername;
-  const finalPassword = password || urlPassword;
+  const finalPassword = password || urlPassword || '';
   const normalizedCustomHeaders = normalizeCustomHeaders(customHeaders);
 
   // Send Basic auth preemptively when credentials are available. Servers that
@@ -382,14 +404,21 @@ export const fetchWithAuth = async (
   // so the user keeps seeing guest content unless the auth header is included
   // on the first request. Digest auth can't be sent preemptively (it needs the
   // server's nonce), so Digest servers still fall through to the retry below.
-  const preemptiveAuth =
-    finalUsername && finalPassword ? createBasicAuth(finalUsername, finalPassword) : null;
+  const preemptiveAuth = finalUsername ? createBasicAuth(finalUsername, finalPassword) : null;
 
-  const fetchURL = useProxy ? getProxiedURL(cleanUrl, false, normalizedCustomHeaders) : cleanUrl;
+  const proxied = useProxy && needsProxy(cleanUrl);
+  const fetchURL = proxied ? getProxiedURL(cleanUrl, false, normalizedCustomHeaders) : cleanUrl;
+  // Fetched directly, a same-origin feed would land in the service worker's
+  // offline cache, which answers with the stored copy when the server is slow.
+  const init: RequestInit = {
+    ...options,
+    method: options.method || 'GET',
+    ...(useProxy && !proxied ? { cache: 'no-store' } : {}),
+  };
   const baseHeaders: Record<string, string> = withOriginSuppressed({
     'User-Agent': READEST_OPDS_USER_AGENT,
     Accept: 'application/atom+xml, application/xml, text/xml, */*',
-    ...(!useProxy ? normalizedCustomHeaders : {}),
+    ...(!proxied ? normalizedCustomHeaders : {}),
     ...(options.headers as Record<string, string>),
   });
   const headers: Record<string, string> = {
@@ -398,12 +427,7 @@ export const fetchWithAuth = async (
   };
 
   const fetch = isTauriAppPlatform() ? tauriFetch : window.fetch;
-  let res = await tlsFetch(
-    fetch,
-    fetchURL,
-    { ...options, method: options.method || 'GET', headers },
-    allowSelfSignedCert,
-  );
+  let res = await tlsFetch(fetch, fetchURL, { ...init, headers }, allowSelfSignedCert);
 
   // Calibre in 'digest' (or 'auto' over http) mode rejects a Basic
   // Authorization header outright with 400 "Unsupported authentication
@@ -412,16 +436,11 @@ export const fetchWithAuth = async (
   // surface the WWW-Authenticate challenge and let the retry below negotiate
   // the scheme the server actually wants.
   if (res.status === 400 && preemptiveAuth) {
-    res = await tlsFetch(
-      fetch,
-      fetchURL,
-      { ...options, method: options.method || 'GET', headers: baseHeaders },
-      allowSelfSignedCert,
-    );
+    res = await tlsFetch(fetch, fetchURL, { ...init, headers: baseHeaders }, allowSelfSignedCert);
   }
 
   // Handle authentication if needed
-  if (!res.ok && (res.status === 401 || res.status === 403) && finalUsername && finalPassword) {
+  if (!res.ok && (res.status === 401 || res.status === 403) && finalUsername) {
     const wwwAuthenticate = res.headers.get('WWW-Authenticate');
     if (wwwAuthenticate) {
       let authHeader: string | null = null;
@@ -445,16 +464,17 @@ export const fetchWithAuth = async (
         res = await tlsFetch(
           fetch,
           fetchURL,
-          {
-            ...options,
-            method: options.method || 'GET',
-            headers: { ...headers, Authorization: authHeader },
-          },
+          { ...init, headers: { ...headers, Authorization: authHeader } },
           allowSelfSignedCert,
         );
       }
     }
   }
+
+  // Links are resolved against the response's address, and the proxy's names
+  // only the one it was asked for.
+  const finalURL = proxied && res.headers.get('X-Final-URL');
+  if (finalURL) Object.defineProperty(res, 'url', { value: finalURL });
 
   return res;
 };

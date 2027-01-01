@@ -122,7 +122,7 @@ describe('BufferedTTSClient with a windowed provider', () => {
         }),
       });
       const client = await start(new CachingProvider(fatal, store));
-      await expect(client.warmSentence(0, 0, 'en', 'Hi.')).rejects.toBeInstanceOf(
+      await expect(client.warmSentence(0, 0, [{ lang: 'en', text: 'Hi.' }])).rejects.toBeInstanceOf(
         types.SpeechSynthesisFatalError,
       );
       const permanent = makeProvider({
@@ -131,7 +131,7 @@ describe('BufferedTTSClient with a windowed provider', () => {
         }),
       });
       const other = await start(new CachingProvider(permanent, store));
-      await expect(other.warmSentence(0, 0, 'en', 'Hi.')).resolves.toBe(false);
+      await expect(other.warmSentence(0, 0, [{ lang: 'en', text: 'Hi.' }])).resolves.toBe(false);
     });
   });
 
@@ -309,6 +309,82 @@ describe('BufferedTTSClient with a windowed provider', () => {
       const client = await start(provider);
       await speak(client, new AbortController().signal, true).done;
       expect(provider.synthesize).toHaveBeenCalled();
+    });
+
+    test('a preload is ready with its first sentence, while the second is still being made', async () => {
+      const finish = new Map<string, () => void>();
+      const synthesize = vi.fn(async ({ text }: { text: string }) => {
+        await new Promise<void>((done) => finish.set(text, done));
+        return audio();
+      });
+      const client = await start(makeProvider({ synthesize }));
+      let ready = false;
+      const { done } = speak(client, new AbortController().signal, true);
+      void done.then(() => (ready = true));
+      await vi.waitFor(() => expect([...finish.keys()]).toEqual(['First sentence.']));
+      await flush();
+      expect(ready).toBe(false);
+
+      finish.get('First sentence.')!();
+      await vi.waitFor(() => expect(finish.has('Second sentence.')).toBe(true));
+      await flush();
+      expect(ready).toBe(true);
+      finish.get('Second sentence.')!();
+    });
+
+    test('a sentence its preload is still asking for gets all its tries from playback too', async () => {
+      const { CachingProvider } = await import('@/services/tts/providers/cache');
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      let asked = 0;
+      const synthesize = vi.fn(async ({ text }: { text: string }) => {
+        await new Promise((done) => setTimeout(done, 60));
+        if (text === 'Second sentence.' && ++asked <= 5) throw new Error('429 Too Many Requests');
+        return audio();
+      });
+      const store = { get: async () => null, put: async () => {} };
+      const client = await start(new CachingProvider(makeProvider({ synthesize }), store));
+      const { signal } = new AbortController();
+      const preload = speak(client, signal, true);
+      await vi.advanceTimersByTimeAsync(60);
+      await preload.done;
+      const { events } = speak(client, signal);
+      await vi.advanceTimersByTimeAsync(10_000);
+      vi.useRealTimers();
+      expect(events.map(({ message }) => message)).not.toContain('Chunk skipped: 1');
+      expect(asked).toBe(6);
+    });
+
+    test('it keeps them when the same words were preloaded for another voice', async () => {
+      const { CachingProvider } = await import('@/services/tts/providers/cache');
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      let asked = 0;
+      const synthesize = vi.fn(async ({ text, lang }: { text: string; lang: string }) => {
+        await new Promise((done) => setTimeout(done, 60));
+        if (text === 'Oui.' && lang === 'en' && ++asked <= 5) throw new Error('429');
+        return audio();
+      });
+      const store = { get: async () => null, put: async () => {} };
+      const client = await start(new CachingProvider(makeProvider({ synthesize }), store));
+      const { signal } = new AbortController();
+      const paragraph = (lang: string) => {
+        parsedMarks = [
+          { name: '0', text: `In ${lang}.`, language: 'en' },
+          { name: '1', text: 'Oui.', language: lang },
+        ];
+      };
+      for (const lang of ['en', 'fr']) {
+        paragraph(lang);
+        const preload = speak(client, signal, true);
+        await vi.advanceTimersByTimeAsync(60);
+        await preload.done;
+      }
+      // The French one is made; playback gets there during the second English try.
+      await vi.advanceTimersByTimeAsync(150);
+      paragraph('en');
+      const { events } = speak(client, signal);
+      await vi.advanceTimersByTimeAsync(10_000);
+      vi.useRealTimers();
+      expect(events.map(({ message }) => message)).not.toContain('Chunk skipped: 1');
     });
 
     test('a cache around a provider without prefetch keeps preloads synthesizing', async () => {

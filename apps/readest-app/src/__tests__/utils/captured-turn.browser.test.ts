@@ -4,6 +4,7 @@ import {
   CapturedTurnHost,
   type CapturedTurnStyle,
 } from '@/app/reader/utils/capturedTurn';
+import { curlFollowing } from '@/utils/pageCurlMesh';
 import { PageCurlRenderer } from '@/utils/pageCurl';
 import { PagePushRenderer } from '@/utils/pagePush';
 import { PageSlideRenderer } from '@/utils/pageSlide';
@@ -35,6 +36,7 @@ describe('CapturedPageTurn (browser)', () => {
   let controller: CapturedPageTurn;
 
   const contentRect = () => new DOMRect(10, 20, W, H);
+  const coverRegion = async () => async () => {};
   const slideSheet = () => host.querySelector<HTMLElement>('[data-page-slide-sheet]')!;
   const waitForPaint = () =>
     new Promise<void>((resolve) => {
@@ -59,6 +61,7 @@ describe('CapturedPageTurn (browser)', () => {
       getContentRect: contentRect,
       capture,
       navigate,
+      coverRegion,
     };
     controller = new CapturedPageTurn(hostApi, { duration: 40 });
   });
@@ -128,6 +131,7 @@ describe('CapturedPageTurn (browser)', () => {
         capture,
         navigate,
         prepareAdjacent,
+        coverRegion,
       },
       { duration: 40 },
     );
@@ -149,6 +153,7 @@ describe('CapturedPageTurn (browser)', () => {
         getContentRect: contentRect,
         capture,
         navigate,
+        coverRegion,
         prepareAdjacent: async () => [
           await createImageBitmap(new Blob([await makePngBuffer('blue')])),
           await createImageBitmap(new Blob([await makePngBuffer('green')])),
@@ -171,6 +176,7 @@ describe('CapturedPageTurn (browser)', () => {
         getContentRect: contentRect,
         capture,
         navigate,
+        coverRegion,
         prepareAdjacent: async () => [
           await createImageBitmap(new Blob([await makePngBuffer('blue')])),
           await createImageBitmap(new Blob([await makePngBuffer('green')])),
@@ -428,7 +434,8 @@ describe('CapturedPageTurn (browser)', () => {
       expect(render).not.toHaveBeenCalled();
       await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
       expect(render).toHaveBeenCalledOnce();
-      expect(render).toHaveBeenLastCalledWith(0.5, { x: 1, y: 0.5 }, false);
+      const { progress, grabY } = curlFollowing(W, H, 0.5, 0.5, 0.5, true, 1);
+      expect(render).toHaveBeenLastCalledWith(progress, { x: 1, y: grabY }, false);
       await controller.endDrag(true);
     } finally {
       render.mockRestore();
@@ -700,6 +707,48 @@ describe('CapturedPageTurn (browser)', () => {
     expect(await warming).toBe(true);
     expect(await turning).toBe(true);
     expect(capture).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps a Curl turn visible when it claims a warm-up still in flight', async () => {
+    // A rapid key press lands while the idle warm-up is capturing. The turn
+    // takes that surface, so the warm-up's neighbour previews must not hide
+    // it: the page would change with no sheet over it (readest#8779).
+    const png = await makePngBuffer();
+    let resolveCapture!: (image: ArrayBuffer) => void;
+    capture.mockImplementationOnce(
+      () =>
+        new Promise<ArrayBuffer>((resolve) => {
+          resolveCapture = resolve;
+        }),
+    );
+    const opacityAtNavigation: string[] = [];
+    navigate.mockImplementation(async () => {
+      const overlay = host.querySelector<HTMLElement>('[data-captured-turn-prepared]');
+      opacityAtNavigation.push(overlay?.style.opacity ?? 'none');
+    });
+    const previewing = new CapturedPageTurn(
+      {
+        getHostElement: () => host,
+        getContentRect: contentRect,
+        capture,
+        navigate,
+        prepareAdjacent: async () => [null, null],
+      },
+      { duration: 40 },
+    );
+    try {
+      const warming = previewing.prepareCapture('curl');
+      await vi.waitFor(() => expect(capture).toHaveBeenCalledOnce());
+      const turning = previewing.turn(true, false, 'curl');
+      resolveCapture(png);
+      await warming;
+
+      expect(await turning).toBe(true);
+      expect(capture).toHaveBeenCalledOnce();
+      expect(opacityAtNavigation).toEqual(['1']);
+    } finally {
+      previewing.dispose();
+    }
   });
 
   it('does not let a late mismatched warm-up replace the active turn surface', async () => {
@@ -1577,7 +1626,9 @@ describe('CapturedPageTurn (browser)', () => {
       const ending = paced.endDrag(true, 1.5);
       await vi.waitFor(() => expect(frames).toHaveLength(1));
 
-      const expectedDuration = 500 / 1.5;
+      // The page's edge is where the finger let go, so more than half the turn is left.
+      const { progress } = curlFollowing(W, H, 0.5, 0.5, 0.5, true, 1);
+      const expectedDuration = (1000 * (1 - progress)) / 1.5;
       frames.shift()!(expectedDuration - 1);
       expect(paced.active).toBe(true);
       expect(frames).toHaveLength(1);
@@ -2106,6 +2157,44 @@ describe('CapturedPageTurn two-column curl (browser)', () => {
     expect(capture).toHaveBeenCalledTimes(1);
   });
 
+  it('never shows the previous page before a turn back where the host cannot cover', async () => {
+    const render = vi.spyOn(PageCurlRenderer.prototype, 'render');
+    try {
+      for (const columns of [1, 2]) {
+        for (const isPageFlip of [false, true]) {
+          capture.mockClear();
+          navigate.mockClear();
+          render.mockClear();
+          const turn = makeController({
+            coverRegion: undefined,
+            getColumnCount: () => columns,
+            isPageFlip: () => isPageFlip,
+          });
+          const hidden: string[] = [];
+          capture.mockImplementation(async () => {
+            const shown = overlay();
+            if (shown?.style.visibility === 'hidden') hidden.push(`${columns} columns`);
+            return png;
+          });
+
+          expect(await turn.turn(false, false, 'curl')).toBe(true);
+          await waitForTurnIdle();
+
+          expect(hidden).toEqual([]);
+          expect(capture).toHaveBeenCalledTimes(1);
+          expect(navigate.mock.calls).toEqual([[false]]);
+          // The old page leaves in the mirror image of a forward turn.
+          const moving = render.mock.calls.filter(([progress]) => progress > 0);
+          expect(moving.length).toBeGreaterThan(0);
+          expect(moving.every(([, , rtl]) => rtl === true)).toBe(true);
+          turn.dispose();
+        }
+      }
+    } finally {
+      render.mockRestore();
+    }
+  });
+
   it('finishes the turn and lifts the cover when the incoming capture fails', async () => {
     capture.mockImplementation(async (rect) => {
       if (isInner(rect)) throw new Error('snapshot failed');
@@ -2146,18 +2235,63 @@ describe('CapturedPageTurn two-column curl (browser)', () => {
   it('commits the incoming column when no overlay interferes', async () => {
     const setIncoming = vi.spyOn(PageCurlRenderer.prototype, 'setIncoming');
     try {
-      // The turn waits INCOMING_WAIT_MS for the capture, then lands the leaf
-      // and rightly drops a bitmap that arrives after that. The capture needs
-      // four paint frames plus a decode, so on a loaded runner a 40 ms leaf
-      // lands first. Keep the leaf in flight until the bitmap is in.
-      const turning = makeController({}, 5_000).turn(true, false, 'curl');
-      await vi.waitFor(() => expect(setIncoming).toHaveBeenCalledTimes(1), { timeout: 3_000 });
+      await makeController().turn(true, false, 'curl');
+      expect(setIncoming).toHaveBeenCalledTimes(1);
       expect(setIncoming.mock.calls[0]![0]).toBeInstanceOf(ImageBitmap);
-      controller!.dispose();
-      await turning;
     } finally {
       setIncoming.mockRestore();
     }
+  });
+
+  // The cover lies over the column the leaf lands on, so a leaf that starts
+  // before it is gone is cut at the spine and shows the old page on its back.
+  it.each([
+    'a tapped',
+    'a released',
+  ])('holds %s leaf until a slow capture of its back is done', async (kind) => {
+    capture.mockImplementation(async (rect) => {
+      if (isInner(rect)) await new Promise((resolve) => setTimeout(resolve, 300));
+      return png;
+    });
+    const render = vi.spyOn(PageCurlRenderer.prototype, 'render');
+    let movedUnderCover = false;
+    uncover.mockImplementation(async () => {
+      movedUnderCover = render.mock.calls.some(([progress]) => progress > 0);
+    });
+    try {
+      const turn = makeController();
+      if (kind === 'a tapped') {
+        expect(await turn.turn(true, false, 'curl')).toBe(true);
+      } else {
+        expect(await turn.beginDrag(true, false, 'curl')).toBe(true);
+        await turn.endDrag(true);
+      }
+      expect(uncover).toHaveBeenCalledTimes(1);
+      expect(movedUnderCover).toBe(false);
+      expect(render.mock.calls.some(([progress]) => progress > 0)).toBe(true);
+    } finally {
+      render.mockRestore();
+    }
+  });
+
+  // Windows and Linux put each cover in a window of its own, so one left by a
+  // drag that was let go would lie over the next turn.
+  it("removes a cancelled drag's cover before the next turn starts", async () => {
+    const uncoveredAtCapture: number[] = [];
+    capture.mockImplementation(async (rect) => {
+      if (isInner(rect)) await new Promise((resolve) => setTimeout(resolve, 300));
+      else uncoveredAtCapture.push(uncover.mock.calls.length);
+      return png;
+    });
+    const turn = makeController();
+    expect(await turn.beginDrag(true, false, 'curl')).toBe(true);
+    await vi.waitFor(() => expect(capture).toHaveBeenCalledTimes(2));
+    const cancelled = turn.endDrag(false);
+    expect(await turn.turn(false, false, 'curl')).toBe(true);
+    await cancelled;
+    // The drag's old page, then the next turn's old and previous pages.
+    expect(uncoveredAtCapture).toEqual([0, 1, 1]);
+    expect(uncover).toHaveBeenCalledTimes(2);
   });
 
   it('lifts the cover when the turn is disposed mid-capture', async () => {

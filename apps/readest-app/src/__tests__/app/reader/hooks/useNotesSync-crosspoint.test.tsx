@@ -92,9 +92,13 @@ vi.mock('@/utils/xcfi', () => ({
 }));
 
 vi.mock('@/utils/crosspointClipping', () => ({
-  getCrossPointAnchorFromCFI: h.anchorMock,
-  getCFIFromCrossPointAnchor: h.cfiMock,
+  createCrossPointConverter: (book: unknown) => ({
+    toAnchor: (cfi: string) => h.anchorMock(cfi, book),
+    toCFI: (anchor: unknown, text: string) => h.cfiMock(anchor, text, book),
+  }),
 }));
+
+vi.mock('@/app/reader/hooks/useWindowActiveChanged', () => ({ useWindowActiveChanged: () => {} }));
 
 import { useNotesSync } from '@/app/reader/hooks/useNotesSync';
 

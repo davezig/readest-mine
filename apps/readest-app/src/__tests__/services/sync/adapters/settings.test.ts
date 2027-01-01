@@ -61,8 +61,14 @@ describe('settingsAdapter', () => {
         contextPromptId: 'custom',
         contextSystemPrompt: 'Explain the era.',
         contextMaxOutputTokens: 4096,
+        xrayMaxOutputTokens: 8192,
       },
-      { contextPromptId: 'default', contextSystemPrompt: '', contextMaxOutputTokens: 0 },
+      {
+        contextPromptId: 'default',
+        contextSystemPrompt: '',
+        contextMaxOutputTokens: 0,
+        xrayMaxOutputTokens: 0,
+      },
     ]) {
       const fields = settingsAdapter.pack({
         name: 'singleton',
@@ -75,8 +81,46 @@ describe('settingsAdapter', () => {
       expect(fields['dictionarySettings.contextMaxOutputTokens']).toBe(
         options.contextMaxOutputTokens,
       );
+      expect(fields['dictionarySettings.xrayMaxOutputTokens']).toBe(options.xrayMaxOutputTokens);
       expect(settingsAdapter.unpack(fields).patch.dictionarySettings).toMatchObject(options);
     }
+  });
+
+  test('round-trips X-Ray names underlined in the text (#8015)', () => {
+    for (const xrayInline of [true, false]) {
+      const fields = settingsAdapter.pack({
+        name: 'singleton',
+        patch: { dictionarySettings: { providerOrder: [], providerEnabled: {}, xrayInline } },
+      });
+      expect(fields['dictionarySettings.xrayInline']).toBe(xrayInline);
+      expect(settingsAdapter.unpack(fields).patch.dictionarySettings).toMatchObject({ xrayInline });
+    }
+  });
+
+  test("round-trips X-Ray's AI service", () => {
+    const xrayTranslatorId = 'llm-1';
+    const fields = settingsAdapter.pack({
+      name: 'singleton',
+      patch: { dictionarySettings: { providerOrder: [], providerEnabled: {}, xrayTranslatorId } },
+    });
+    expect(fields['dictionarySettings.xrayTranslatorId']).toBe(xrayTranslatorId);
+    expect(settingsAdapter.unpack(fields).patch.dictionarySettings).toMatchObject({
+      xrayTranslatorId,
+    });
+  });
+
+  test('round-trips the AI service that finds speakers', () => {
+    const speakerTranslatorId = 'llm-2';
+    const fields = settingsAdapter.pack({
+      name: 'singleton',
+      patch: {
+        dictionarySettings: { providerOrder: [], providerEnabled: {}, speakerTranslatorId },
+      },
+    });
+    expect(fields['dictionarySettings.speakerTranslatorId']).toBe(speakerTranslatorId);
+    expect(settingsAdapter.unpack(fields).patch.dictionarySettings).toMatchObject({
+      speakerTranslatorId,
+    });
   });
 
   test('declares no `binary` capability — bundled metadata only', () => {

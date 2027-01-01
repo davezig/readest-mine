@@ -6,7 +6,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import BooknoteItem from '@/app/reader/components/sidebar/BooknoteItem';
 import { BooknoteTimeProvider } from '@/app/reader/components/sidebar/BooknoteTime';
+import { storeInk } from '@/services/handwriting/inkFile';
+import { sameInkNotes } from '@/services/handwriting/persistence';
 import { BookNote } from '@/types/book';
+import type { FileSystem } from '@/types/system';
 import { eventDispatcher } from '@/utils/event';
 import { NOTE_PREFIX } from '@/types/view';
 
@@ -48,7 +51,7 @@ vi.mock('@/context/EnvContext', () => ({
 
 vi.mock('@/store/settingsStore', () => ({
   useSettingsStore: () => ({
-    settings: { globalReadSettings: { customHighlightColors: {} } },
+    settings: { globalReadSettings: { customHighlightColors: {} }, globalViewSettings: {} },
   }),
 }));
 
@@ -128,6 +131,33 @@ describe('BooknoteItem', () => {
     expect(
       badge.compareDocumentPosition(firstText) & Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
+  });
+
+  it('shows what was drawn on a page, but not marks that need their text', () => {
+    const drawing = (ink: object) =>
+      makeItem({
+        type: 'ink',
+        text: 'Page 3',
+        ink: [
+          {
+            id: 's',
+            color: '#1a1a1a',
+            width: 0.01,
+            points: [
+              [0.1, 0.1],
+              [0.2, 0.2],
+            ],
+            ...ink,
+          },
+        ],
+      });
+    renderItem(drawing({ page: 2 }));
+    expect(document.querySelector('.booknote-text')!.textContent).toBe('Page 3');
+    expect(document.querySelectorAll('svg path[stroke="#1a1a1a"]')).toHaveLength(1);
+    cleanup();
+
+    renderItem(drawing({ anchor: 'epubcfi(/6/4!/4/2/1:5)', shape: 'flow' }));
+    expect(document.querySelectorAll('svg path[stroke="#1a1a1a"]')).toHaveLength(0);
   });
 
   it('refreshes the relative time every minute without remounting the item', () => {
@@ -284,6 +314,87 @@ describe('BooknoteItem', () => {
     expect(actionsClass()).not.toContain('group-hover');
     expect(actionsClass()).toContain('group-focus-within:max-h-8');
     expect(screen.getByRole('button', { name: 'Delete' }).className).not.toContain('group-hover');
+  });
+
+  // Both compare the notes they hold with the new list, note by note.
+  it('deletes a drawing from its page and from its file (#9473)', async () => {
+    const files = new Map<string, string>();
+    const fs = {
+      exists: async (path: string) => files.has(path),
+      writeFile: async (path: string, _base: string, content: string) => {
+        files.set(path, content);
+      },
+    } as unknown as FileSystem;
+    const book = { hash: 'hash1' };
+    const drawing = makeItem({ type: 'ink', text: 'Page 3', style: undefined, ink: [] });
+    const onPage = [drawing];
+    mocks.state.booknotes = [drawing];
+    await storeInk(fs, book, { booknotes: onPage });
+
+    renderItem(drawing);
+    fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
+
+    const booknotes = mocks.state.booknotes as BookNote[];
+    expect(booknotes[0]!.deletedAt).toBeGreaterThan(0);
+    expect(sameInkNotes(booknotes, onPage), 'the page still shows it').toBe(false);
+    await storeInk(fs, book, { booknotes });
+    const [stored] = JSON.parse(files.get('hash1/ink.json')!).notes;
+    expect(stored.deletedAt, 'the file still has it').toBe(booknotes[0]!.deletedAt);
+  });
+
+  it('in selection mode a tap on the card selects it instead of navigating (#6163)', () => {
+    const dispatch = vi.spyOn(eventDispatcher, 'dispatch');
+    const onToggleSelection = vi.fn();
+    render(
+      <BooknoteTimeProvider>
+        <ul>
+          <BooknoteItem
+            bookKey='hash1-primary'
+            item={makeItem()}
+            inlineNoteEditing
+            onToggleSelection={onToggleSelection}
+          />
+        </ul>
+      </BooknoteTimeProvider>,
+    );
+    fireEvent.click(screen.getByText('highlighted words'));
+    expect(onToggleSelection).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole('checkbox'));
+    expect(onToggleSelection).toHaveBeenCalledTimes(2);
+    expect(dispatch).not.toHaveBeenCalledWith('navigate', expect.anything());
+    expect(screen.queryByRole('button', { name: 'Delete' })).toBeNull();
+  });
+
+  it('in selection mode a link in a note selects the card without leaving the reader', () => {
+    const onToggleSelection = vi.fn();
+    render(
+      <BooknoteTimeProvider>
+        <ul>
+          <BooknoteItem
+            bookKey='hash1-primary'
+            item={makeItem({ note: '[site](https://example.com)' })}
+            onToggleSelection={onToggleSelection}
+          />
+        </ul>
+      </BooknoteTimeProvider>,
+    );
+    expect(fireEvent.click(screen.getByRole('link', { name: 'site' }))).toBe(false);
+    expect(onToggleSelection).toHaveBeenCalledTimes(1);
+  });
+
+  it('names the checkbox of an annotation with no text', () => {
+    render(
+      <BooknoteTimeProvider>
+        <ul>
+          <BooknoteItem
+            bookKey='hash1-primary'
+            item={makeItem({ text: '' })}
+            onToggleSelection={vi.fn()}
+          />
+        </ul>
+      </BooknoteTimeProvider>,
+    );
+    expect(screen.getByRole('checkbox', { name: 'Annotation' })).toBeTruthy();
   });
 
   it('long press on iOS focuses the card to reveal actions without navigating (#6568)', () => {

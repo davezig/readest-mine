@@ -35,6 +35,7 @@ import type { SystemSettings } from '@/types/settings';
 import type { EnvConfigType } from '@/services/environment';
 import { useSettingsStore } from '@/store/settingsStore';
 import { publishReplicaUpsert } from '@/services/sync/replicaPublish';
+import { getReplicaSync } from '@/services/sync/replicaSync';
 import {
   SETTINGS_DICTIONARY_FIELDS,
   SETTINGS_ENCRYPTED_FIELDS,
@@ -49,6 +50,7 @@ import { cryptoSession } from '@/libs/crypto/session';
 import { ensurePassphraseUnlocked } from '@/services/sync/passphraseGate';
 import { isCredentialsSyncEnabled, isSyncCategoryEnabled } from '@/services/sync/syncCategories';
 import { useCustomDictionaryStore } from '@/store/customDictionaryStore';
+import { useReaderStore } from '@/store/readerStore';
 import {
   withConnectionForgotten,
   type ForgettableConnection,
@@ -283,6 +285,16 @@ export const publishSettingsIfChanged = (settings: SystemSettings): Promise<void
 };
 
 /**
+ * Push the settings changes published so far, for a caller about to reload
+ * the page: the reload would drop the passes still running and the debounced
+ * push of their row.
+ */
+export const flushSettingsPublish = async (): Promise<void> => {
+  await Promise.allSettled([...inFlightPasses]);
+  await getReplicaSync()?.manager.flush();
+};
+
+/**
  * Publish a Forget (#7799): the connection's whitelisted fields at their
  * reset values. The cleared login ships as empty values even with
  * credentials sync off or the session locked, since an empty value carries
@@ -507,6 +519,7 @@ export const applyRemoteSettings = (
   if (patch.dictionarySettings) {
     useCustomDictionaryStore.getState().applyRemoteDictionarySettings(patch.dictionarySettings);
   }
+  if (patch.globalViewSettings) useReaderStore.getState().leaveOldDefaults();
 };
 
 /**

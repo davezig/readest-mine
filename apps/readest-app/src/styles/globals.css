@@ -9,8 +9,14 @@
 /* The built-in Readest themes, compiled from themes.ts (see daisyui-themes.ts). */
 @plugin './daisyui-themes.ts';
 
+/* A low screen, such as a phone on its side. */
+@custom-variant short (@media (max-height: 34rem));
+
 @custom-variant eink (html[data-eink='true'] &);
 @custom-variant not-eink (html:not([data-eink='true']) &);
+/* An Android e-ink launch, while native loading dots show behind the page: see
+   utils/launchReady.ts. After `eink`, to win over it. */
+@custom-variant launching (html[data-launching] &);
 /* Theme names are `${color}-light` / `${color}-dark` (see themeStore
    applyDataTheme). Tailwind's built-in `dark:` follows prefers-color-scheme,
    which does not track the in-app theme, so branch on the attribute. */
@@ -340,6 +346,79 @@
     height: 100vh !important;
   }
 
+  /* Android's navigation buttons (#9231), set by useTheme. A page is laid out
+     beside them: `contain` makes the body the box of its fixed dialogs, sheets
+     and popups too. */
+  :root[data-navigation-bar='beside']:not([data-launching]) {
+    background: var(--navigation-bar-color);
+  }
+
+  :root[data-navigation-bar='beside'] body {
+    position: fixed;
+    inset: 0 var(--navigation-bar-right) var(--navigation-bar-bottom) var(--navigation-bar-left);
+    contain: layout;
+  }
+
+  :root[data-navigation-bar='beside'] :is(.full-height, .h-screen) {
+    height: calc(100vh - var(--navigation-bar-bottom)) !important;
+  }
+
+  /* Over the reader they get a solid strip, and its dialogs and viewers stay
+     clear of it. */
+  :root[data-navigation-bar='over'] body::after {
+    content: '';
+    position: fixed;
+    inset: 0;
+    z-index: 40;
+    border: 0 solid var(--navigation-bar-color);
+    border-width: 0 var(--navigation-bar-right) var(--navigation-bar-bottom)
+      var(--navigation-bar-left);
+    pointer-events: none;
+  }
+
+  :root[data-navigation-bar='over'] :is(.modal, .image-viewer, .table-viewer) {
+    inset: 0 var(--navigation-bar-right) var(--navigation-bar-bottom) var(--navigation-bar-left);
+    width: auto;
+    height: auto;
+  }
+
+  /* So do the side panels: the sidebar at the left, the notebook at the right,
+     swapped in an RTL UI. On a narrow screen they reach both sides. */
+  :root[data-navigation-bar='over'] :is(.sidebar-container, .notebook-container) {
+    padding-bottom: var(--navigation-bar-bottom);
+  }
+
+  :root[data-navigation-bar='over']:not([dir='rtl']) .sidebar-container,
+  :root[data-navigation-bar='over'][dir='rtl'] .notebook-container {
+    padding-left: var(--navigation-bar-left);
+  }
+
+  :root[data-navigation-bar='over']:not([dir='rtl']) .notebook-container,
+  :root[data-navigation-bar='over'][dir='rtl'] .sidebar-container {
+    padding-right: var(--navigation-bar-right);
+  }
+
+  @media (width < 640px) {
+    :root[data-navigation-bar='over'] :is(.sidebar-container, .notebook-container) {
+      padding-right: var(--navigation-bar-right);
+      padding-left: var(--navigation-bar-left);
+    }
+  }
+
+  /* What floats at the bottom of a book. Another book's toolbar can show the
+     buttons, so this follows them, not the book's own toolbar. */
+  :root[data-navigation-bar='over'] .clear-navigation-buttons {
+    margin: 0 var(--cell-navigation-bar-right, 0px) var(--cell-navigation-bar-bottom, 0px)
+      var(--cell-navigation-bar-left, 0px);
+  }
+
+  @media (width >= 640px) {
+    :root[data-navigation-bar='over'] .sm\:toast-end {
+      margin-right: var(--navigation-bar-right);
+      margin-left: var(--navigation-bar-left);
+    }
+  }
+
   foliate-view {
     display: block;
     width: 100%;
@@ -457,7 +536,8 @@
      `display: none`, which any display utility on the content (`inline`,
      `flex`) overrides, leaving an invisible but clickable menu in place. */
   :where(
-    .dropdown:not(details, .dropdown-open, .dropdown-hover:hover, :focus-within) .dropdown-content
+    .dropdown:not(details, .dropdown-open, .dropdown-hover:hover, :focus-within) .dropdown-content,
+    .dropdown-close .dropdown-content
   ) {
     visibility: hidden;
   }
@@ -563,17 +643,6 @@
   .ui-rtl .dropdown-right::after {
     right: auto;
     left: 20px;
-  }
-
-  .ui-rtl .dropdown-end > :where(.dropdown-content) {
-    inset-inline-end: auto;
-    inset-inline-start: 0;
-  }
-
-  .ui-rtl .settings-menu,
-  .ui-rtl .view-menu {
-    inset-inline-end: auto;
-    inset-inline-start: 0;
   }
 
   .ui-rtl .dropdown-content,
@@ -813,6 +882,18 @@
     inset: -10px;
   }
 
+  /* A maximized window ends at the edge of the screen, where the pointer stops:
+     pushed up it stays on a button, and into the corner on close (#9902). The
+     tallest header has 20px above its buttons. Close also has to cover its
+     header's padding: 16px, unless the header sets another. */
+  .window-buttons[data-maximized] .window-button::before {
+    top: -20px;
+  }
+
+  .window-buttons[data-maximized] .window-button:last-child::before {
+    inset-inline-end: calc(-1 * var(--window-edge-gap, 16px));
+  }
+
   input[type='range'].slider-input {
     -webkit-appearance: none;
     appearance: none;
@@ -889,6 +970,20 @@
 
     :where(.loading-infinity) {
       mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' xmlns:xlink='http://www.w3.org/1999/xlink' style='shape-rendering:auto;' width='200px' height='200px' viewBox='0 0 100 100' preserveAspectRatio='xMidYMid'%3E%3Cpath fill='none' stroke='black' stroke-width='10' stroke-dasharray='205.271 51.318' d='M24.3 30C11.4 30 5 43.3 5 50s6.4 20 19.3 20c19.3 0 32.1-40 51.4-40C88.6 30 95 43.3 95 50s-6.4 20-19.3 20C56.4 70 43.6 30 24.3 30z' stroke-linecap='round' style='transform:scale(0.8);transform-origin:50px 50px'%3E%3Canimate attributeName='stroke-dashoffset' repeatCount='indefinite' dur='2s' keyTimes='0;1' values='0;256.589'/%3E%3C/path%3E%3C/svg%3E");
+    }
+  }
+
+  /* On e-ink a spinner turns in steps: a still arc, turned 45° at a time and held there, so
+     every frame is a finished picture. daisyUI's turns through SMIL in its mask, which e-ink
+     can't show smoothly and Readest Lite (Blitz) draws as a still, full ring. */
+  html[data-eink='true'] .loading {
+    mask-image: url("data:image/svg+xml,%3Csvg width='24' height='24' viewBox='0 0 24 24' xmlns='http://www.w3.org/2000/svg'%3E%3Ccircle cx='12' cy='12' r='9.5' fill='none' stroke='black' stroke-width='3' stroke-linecap='round' stroke-dasharray='42 150'/%3E%3C/svg%3E");
+    animation: eink-loading 2s steps(8) infinite;
+  }
+
+  @keyframes eink-loading {
+    to {
+      transform: rotate(360deg);
     }
   }
 
@@ -1045,6 +1140,11 @@
     background-color: var(--color-base-100) !important;
   }
 
+  [data-eink='true'] .on-screen-keyboard [data-pressed] {
+    background-color: var(--color-base-content) !important;
+    color: var(--color-base-100) !important;
+  }
+
   /* daisyUI paints the `.progress` track as `color-mix(in oklab, currentColor
      20%, transparent)`, and the build ships `background-color: currentColor`
      ahead of it as the fallback for engines without color-mix() (Chromium < 111;
@@ -1148,6 +1248,12 @@
     border: 1px solid var(--color-base-content) !important;
   }
 
+  /* Its own rule: an engine without the in-page picker drops all of it. */
+  [data-eink='true'] .select::picker(select) {
+    border: 1px solid var(--color-base-content) !important;
+    box-shadow: none !important;
+  }
+
   [data-eink='true'] hr {
     border-color: color-mix(in oklab, var(--color-base-content) 75%, transparent) !important;
   }
@@ -1167,6 +1273,19 @@
   }
   .btn-contrast:hover {
     opacity: 0.9;
+  }
+
+  /* daisyUI's other button colors kept their fill under the ink label above, so
+     a dark theme put a pale label on yellow or red (#8698). Draw them as paper
+     with an ink rule, a step below a solid ink action beside them. `:where()`
+     keeps this at the specificity of the rule below, so `eink-contrast` or
+     `btn-outline` still makes one solid ink. A disabled one keeps its look. */
+  [data-eink='true']
+    :is(.btn-secondary, .btn-accent, .btn-info, .btn-success, .btn-warning, .btn-error):where(
+      :not(:disabled, .btn-disabled)
+    ) {
+    background-color: var(--color-base-100) !important;
+    border: 1px solid var(--color-base-content) !important;
   }
 
   [data-eink='true'] .btn-primary,
@@ -1859,4 +1978,27 @@
 [data-eink='true'] .bookshelf-group-target {
   animation: none;
   transition: none;
+}
+
+/* The native turn sheet covers the turning cell, so its webview does not repaint while it plays. */
+[data-native-turn-frozen] foliate-view {
+  visibility: hidden;
+}
+
+/* Plans FAQ: slide an answer open where the browser can animate to an `auto`
+   height. Elsewhere, with reduced motion and on e-ink, it opens at once. */
+@media (prefers-reduced-motion: no-preference) {
+  html:not([data-eink='true']) .faq-item {
+    interpolate-size: allow-keywords;
+  }
+  html:not([data-eink='true']) .faq-item::details-content {
+    block-size: 0;
+    overflow-y: clip;
+    transition:
+      block-size 0.25s ease,
+      content-visibility 0.25s allow-discrete;
+  }
+  html:not([data-eink='true']) .faq-item[open]::details-content {
+    block-size: auto;
+  }
 }

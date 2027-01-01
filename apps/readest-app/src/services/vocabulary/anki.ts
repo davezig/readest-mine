@@ -3,6 +3,7 @@
 // docs/superpowers/specs/2026-11-04-anki-link-design.md
 import { TRANSLATOR_LANGS } from '@/services/constants';
 import { buildBookAppLink } from '@/utils/deeplink';
+import { decodeEntities } from '@/utils/entities';
 import { getLanguageName } from '@/utils/lang';
 import { entryId, normalizeWordKey, vocabularyLang } from './entry';
 import { UNSPACED, ankiCardOf, ankiPartsOf, escapeHtml } from './export';
@@ -38,17 +39,6 @@ const isMarkTag = (tag: string) => Object.values(MARK_TAGS).includes(tag.toLower
 const BREAKS = /<br\s*\/?>|<\/?(?:div|p|li|h[1-6]|tr)\b[^>]*>/gi;
 const SOUND = /\[sound:[^\]]*\]/g;
 const CLOZE = /\{\{c\d+::(.*?)(?:::.*?)?\}\}/;
-
-// One reused element decodes entities: a textarea's content is parsed as text,
-// so nothing in a field can load or run. Parsing a new document per field cost
-// seconds on a large deck.
-let decoder: HTMLTextAreaElement | null = null;
-const decodeEntities = (s: string) => {
-  if (!s.includes('&')) return s;
-  decoder ??= document.createElement('textarea');
-  decoder.innerHTML = s;
-  return decoder.value;
-};
 
 /**
  * Remove every tag. One pass already leaves no `<…>` pair; repeating until
@@ -96,8 +86,11 @@ const isReadestNote = (tags: string) => tags.split(/\s+/).includes('readest');
 
 export const ankiHintOf = (fields: string[], tags = ''): string | undefined => {
   let back = fields[1] ?? '';
-  // A Readest card's back ends with the book line in <small>; it is never the hint.
-  if (isReadestNote(tags)) back = back.replace(/<small>[\s\S]*?<\/small>/gi, '');
+  // A Readest card's back ends with the book line in <small>, then in a file
+  // export the dictionary entry after an <hr>; neither is ever the hint.
+  if (isReadestNote(tags)) {
+    back = back.replace(/<hr[\s\S]*$/i, '').replace(/<small>[\s\S]*?<\/small>/gi, '');
+  }
   const line = cleanAnkiField(back)[0];
   return line ? line.slice(0, MAX_HINT_LEN) : undefined;
 };

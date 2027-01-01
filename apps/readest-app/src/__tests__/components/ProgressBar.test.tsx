@@ -1,11 +1,13 @@
 // @vitest-environment happy-dom
+import { readFileSync } from 'node:fs';
 import { cleanup, fireEvent, render } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import ProgressBar from '@/app/reader/components/ProgressBar';
-import { DEFAULT_VIEW_CONFIG } from '@/services/constants';
+import { DEFAULT_BOOK_LAYOUT, DEFAULT_VIEW_CONFIG } from '@/services/constants';
 import { clearChapterScreens, recordChapterScreens } from '@/utils/chapterScreens';
 import type { BookProgress, ViewSettings } from '@/types/book';
+import type { PagePreview } from '@/store/readerProgressStore';
 import type { TOCItem } from '@/libs/document';
 
 const saveViewSettings = vi.fn();
@@ -16,6 +18,7 @@ vi.mock('@/hooks/useMedianPageDurationSecs', () => ({
 
 let currentViewSettings: ViewSettings;
 let currentProgress: BookProgress | null;
+let currentPreview: PagePreview | null = null;
 let currentBookData: {
   isFixedLayout: boolean;
   bookDoc?: {
@@ -28,7 +31,7 @@ let currentBookData: {
     }[];
   };
 } | null;
-let currentRenderer: { page: number; pages: number; atEnd?: boolean };
+let currentRenderer: { page: number; pages: number; atLastPage?: boolean };
 let currentSectionFractions: number[] = [];
 let currentTocHrefIndex: Record<string, number> = {};
 
@@ -44,6 +47,7 @@ vi.mock('@/hooks/useTranslation', () => ({
   },
 }));
 
+let currentTTSEnabled = false;
 let currentAppService = { isMobile: false, hasSafeAreaInset: false };
 vi.mock('@/context/EnvContext', () => ({
   useEnv: () => ({ envConfig: {}, appService: currentAppService }),
@@ -62,6 +66,9 @@ vi.mock('@/store/readerStore', () => {
       resolveNavigation: (href: string) =>
         href in currentTocHrefIndex ? { index: currentTocHrefIndex[href]! } : null,
     }),
+    get viewStates() {
+      return { 'book-1': { ttsEnabled: currentTTSEnabled } };
+    },
   };
   return {
     useReaderStore: <R,>(selector?: (s: typeof state) => R) => (selector ? selector(state) : state),
@@ -74,6 +81,7 @@ vi.mock('@/store/readerStore', () => {
 vi.mock('@/store/readerProgressStore', () => ({
   useBookProgress: () => currentProgress,
   getBookProgress: () => currentProgress,
+  usePagePreview: () => currentPreview,
 }));
 
 vi.mock('@/store/bookDataStore', () => {
@@ -123,7 +131,9 @@ beforeEach(() => {
   saveViewSettings.mockClear();
   medianPageDurationSecs = null;
   currentAppService = { isMobile: false, hasSafeAreaInset: false };
+  currentTTSEnabled = false;
   currentProgress = null;
+  currentPreview = null;
   currentBookData = { isFixedLayout: false };
   currentRenderer = { page: 0, pages: 0 };
   currentSectionFractions = [];
@@ -170,6 +180,36 @@ describe('ProgressBar — fixed-layout remaining pages', () => {
     expect(container.querySelector('.progressinfo')?.getAttribute('aria-label')).toContain(
       'pages left in chapter',
     );
+  });
+});
+
+describe('ProgressBar — remaining pages in the label', () => {
+  afterEach(() => localStorage.removeItem('i18nextLng'));
+
+  // The translations wrap the number and the words in <0> and <1> for the
+  // visible text. A screen reader would read those marks out.
+  it.each([
+    { lang: 'en', suffix: '_other', isFixedLayout: false, text: '3 pages left in chapter' },
+    { lang: 'en', suffix: '_other', isFixedLayout: true, text: '3 pages left in book' },
+    { lang: 'zh-CN', suffix: '', isFixedLayout: false, text: '本章剩余三页' },
+    { lang: 'zh-CN', suffix: '', isFixedLayout: true, text: '本书剩余三页' },
+  ])('reads $text', ({ lang, suffix, isFixedLayout, text }) => {
+    const translations: Record<string, string> = JSON.parse(
+      readFileSync(`public/locales/${lang}/translation.json`, 'utf8'),
+    );
+    const value = lang === 'en' ? 'count' : 'number';
+    const key = `{{${value}}} pages left in ${isFixedLayout ? 'book' : 'chapter'}`;
+    currentTranslations = { [key]: translations[key + suffix]! };
+    localStorage.setItem('i18nextLng', lang);
+    currentViewSettings = { ...baseSettings, vertical: lang === 'zh-CN' } as ViewSettings;
+    currentProgress = makeProgress(2, 5);
+    currentBookData = { isFixedLayout };
+    currentRenderer = { page: 1, pages: 4 };
+
+    const { container } = renderProgressBar();
+
+    const label = container.querySelector('.progressinfo')?.getAttribute('aria-label');
+    expect(label?.split(', ').at(-1)).toBe(text);
   });
 });
 
@@ -290,7 +330,7 @@ describe('ProgressBar — calibrated page pair', () => {
     recordChapterScreens('book-1', 0, 2);
     recordChapterScreens('book-1', 1, 2);
     recordChapterScreens('book-1', 2, 1);
-    currentRenderer = { page: 1, pages: 2, atEnd: true };
+    currentRenderer = { page: 1, pages: 2, atLastPage: true };
 
     const { container } = renderProgressBar();
 
@@ -313,6 +353,41 @@ describe('ProgressBar — calibrated page pair', () => {
     const { container } = renderProgressBar();
 
     expect(container.querySelector('.progress-info-label')?.textContent).toBe('3 / 5');
+  });
+});
+
+// A native page turn captures the next page with the footer over it (#8068).
+describe('ProgressBar — a page a native turn previews', () => {
+  it('shows the previewed page, then the reading position again', () => {
+    currentViewSettings = {
+      ...baseSettings,
+      progressStyle: 'fraction',
+      showProgressInfo: true,
+      showRemainingPages: true,
+    } as ViewSettings;
+    currentProgress = makeProgress(2, 10);
+    currentRenderer = { page: 1, pages: 4 };
+    currentPreview = { progress: makeProgress(3, 10), page: 2, pages: 4, atEnd: false };
+
+    const { container, rerender } = renderProgressBar();
+    const label = () => container.querySelector('.progress-info-label')?.textContent;
+    const info = () => container.querySelector('.progressinfo')?.getAttribute('aria-label');
+    expect(label()).toBe('4 / 10');
+    expect(info()).toContain('On 3 of 4 page');
+    expect(info()).toContain('2 pages left in chapter');
+
+    currentPreview = null;
+    rerender(
+      <ProgressBar
+        bookKey='book-1'
+        horizontalGap={0}
+        contentInsets={{ top: 0, right: 0, bottom: 0, left: 0 }}
+        gridInsets={{ top: 0, right: 0, bottom: 0, left: 0 }}
+      />,
+    );
+    expect(label()).toBe('3 / 10');
+    expect(info()).toContain('On 2 of 4 page');
+    expect(info()).toContain('3 pages left in chapter');
   });
 });
 
@@ -447,6 +522,29 @@ describe('ProgressBar — localized numerals', () => {
     const label = container.querySelector('.progressinfo')?.getAttribute('aria-label') ?? '';
     expect(label).toMatch(/[〇一二三四五六七八九十百]+m left in book/);
     expect(label).not.toMatch(/\d+m left/);
+  });
+
+  // #10012
+  it.each([
+    [true, '二 · 五', '一m and 三 pages left in chapter'],
+    [false, '2 · 5', '1m and 3 pages left in chapter'],
+  ])('with Chinese Numerals %s, reads %s', (chineseNumerals, page, left) => {
+    localStorage.setItem('i18nextLng', 'zh-CN');
+    currentViewSettings = {
+      ...baseSettings,
+      vertical: true,
+      showRemainingTime: true,
+      showRemainingPages: true,
+      chineseNumerals,
+    } as ViewSettings;
+    currentProgress = { ...makeProgress(2, 5), pageinfo: { current: 1, total: 5 } } as BookProgress;
+    currentRenderer = { page: 1, pages: 4 };
+
+    const { container } = renderProgressBar();
+
+    const label = container.querySelector('.progressinfo')?.getAttribute('aria-label') ?? '';
+    expect(label.split(', ')).toEqual(expect.arrayContaining([left]));
+    expect(container.textContent).toContain(page);
   });
 });
 
@@ -607,6 +705,50 @@ describe('ProgressBar — footer overlay pointer contract', () => {
     const { container } = renderProgressBar();
 
     expect(container.querySelector('.progress-pill')).toBeNull();
+  });
+});
+
+describe('ProgressBar — a fixed-layout page that runs past the viewport (#6596)', () => {
+  const footer = (overrides: Partial<ViewSettings>, ttsEnabled = false) => {
+    currentViewSettings = { ...DEFAULT_BOOK_LAYOUT, ...baseSettings, ...overrides };
+    currentBookData = { isFixedLayout: true };
+    currentTTSEnabled = ttsEnabled;
+    const { container } = render(
+      <ProgressBar
+        bookKey='book-1'
+        horizontalGap={0}
+        contentInsets={{ top: 0, right: 0, bottom: 0, left: 0 }}
+        gridInsets={{ top: 0, right: 0, bottom: 0, left: 0 }}
+        hidden
+      />,
+    );
+    return container.querySelector<HTMLElement>('.progressinfo')!.classList;
+  };
+
+  it('hides over the page', () => {
+    expect(footer({ scrolled: true }).contains('invisible')).toBe(true);
+    expect(footer({ scrolled: true, ttsPlayerStyle: 'full' }, true).contains('invisible')).toBe(
+      true,
+    );
+    expect(footer({ scrolled: true, ttsPlayerStyle: 'minimal' }).contains('invisible')).toBe(true);
+  });
+
+  it('hides over a zoomed page in paginated mode, which keeps no band', () => {
+    expect(footer({ scrolled: false }).contains('invisible')).toBe(true);
+    expect(footer({ scrolled: false, ttsPlayerStyle: 'minimal' }, true).contains('invisible')).toBe(
+      true,
+    );
+  });
+
+  it.each([
+    ['Solid Footer', { solidScrolledFooter: true }, false],
+    ['the sticky progress bar', { showStickyProgressBar: true }, false],
+    ['the minimal Read Aloud player', { ttsPlayerStyle: 'minimal' }, true],
+  ] as const)('shows in the band %s keeps in scrolled mode', (_name, overrides, ttsEnabled) => {
+    const band = { scrolled: true, ...overrides };
+    expect(footer(band, ttsEnabled).contains('invisible')).toBe(false);
+    // The Page Margin slider goes down to 0, which leaves no room for the text.
+    expect(footer({ ...band, marginBottomPx: 0 }, ttsEnabled).contains('invisible')).toBe(true);
   });
 });
 

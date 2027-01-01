@@ -3,10 +3,10 @@ import { v4 as uuidv4 } from 'uuid';
 import { useEnv } from '@/context/EnvContext';
 import { useBookDataStore } from '@/store/bookDataStore';
 import { useReaderStore } from '@/store/readerStore';
-import { useBookProgress } from '@/store/readerProgressStore';
+import { getBookProgress, useBookProgress } from '@/store/readerProgressStore';
 import { FURTHEST_DWELL_MS, countsAsReading } from '@/services/sync/file/furthest';
 import { defaultDeviceName, needsSyncChoice } from '@/services/sync/file/conflict';
-import { progressFraction } from '@/services/sync/file/merge';
+import { configChanged, mergeRemoteConfigs, progressFraction } from '@/services/sync/file/merge';
 import {
   buildDeviceRecord,
   mergeDeviceLists,
@@ -18,11 +18,18 @@ import { useQuotaStats } from '@/hooks/useQuotaStats';
 import { useTranslation } from '@/hooks/useTranslation';
 import { debounce } from '@/utils/debounce';
 import { eventDispatcher } from '@/utils/event';
+import { pickNewerTTSRoles } from '@/utils/ttsRoles';
+import { pickNewerUserStylesheets } from '@/utils/userStylesheets';
+import { isFirstOpenPage } from '@/utils/positionTime';
 import { FIXED_LAYOUT_FORMATS, type BookConfig, type BookNote } from '@/types/book';
 import { getCFIFromXPointer, getXPointerFromCFI } from '@/utils/xcfi';
 import { recordFlow } from '@/services/sync/dataFlow/log';
+import { isFeedBook } from '@/services/rss/feedBookUrl';
+import { lacksArticle } from '@/services/rss/feedReader';
+import { awaitsFeedUpdate, showFeedUpdate } from '../utils/feedUpdate';
 import { FileSyncEngine, type PairingOptions } from '@/services/sync/file/engine';
 import { computeContentFingerprint } from '@/services/sync/file/pairing';
+import type { RemoteBookConfig } from '@/services/sync/file/wire';
 import { FileSyncError } from '@/services/sync/file/provider';
 import { createAppLocalStore } from '@/services/sync/file/appLocalStore';
 import {
@@ -59,12 +66,8 @@ import { useWindowActiveChanged } from './useWindowActiveChanged';
  * live one down with it. Every per-backend operation is wrapped in its own
  * try/catch.
  *
- * Merge chaining (the subtle part): `engine.pullBookConfig(book, config)`
- * merges `config` with that backend's remote and returns the merged result.
- * Pulling from several backends CHAINS — backend 2 must merge on top of the
- * config backend 1 already merged, so the final config reflects every
- * mirror. Pulling all of them against the ORIGINAL local config and keeping
- * one result would silently drop whichever mirror lost the race.
+ * Remote configs are merged in backend order against the current reader
+ * config after the last asynchronous read.
  *
  * Energy budget — these constants are deliberately tuned for mobile:
  *   - Push debounce: 5 s. Long enough to collapse a swipe burst into one PUT,
@@ -165,6 +168,12 @@ export const useFileSync = (bookKey: string) => {
   const { settings, setSettings, saveSettings } = useSettingsStore();
   const getViewsById = useReaderStore((s) => s.getViewsById);
   const getView = useReaderStore((s) => s.getView);
+  const getViewSettings = useReaderStore((s) => s.getViewSettings);
+  const setViewSettings = useReaderStore((s) => s.setViewSettings);
+  const stylesheetsUpdatedAt = useReaderStore(
+    (s) => s.getViewSettings(bookKey)?.userStylesheetsUpdatedAt,
+  );
+  const ttsRolesUpdatedAt = useReaderStore((s) => s.getViewSettings(bookKey)?.ttsRoles?.updatedAt);
   const getConfig = useBookDataStore((s) => s.getConfig);
   const setConfig = useBookDataStore((s) => s.setConfig);
   const getBookData = useBookDataStore((s) => s.getBookData);
@@ -203,6 +212,8 @@ export const useFileSync = (bookKey: string) => {
   /** Fork: the latest progress, for handlers that outlive a render. */
   const latestProgressRef = useRef(progress);
   latestProgressRef.current = progress;
+  /** Engines whose config is merged here; another server makes another engine. */
+  const pulledRef = useRef(new WeakSet<FileSyncEngine>());
   /** Backends whose book binary this instance already pushed. */
   const fileSyncedRef = useRef(new Set<FileSyncBackendKind>());
   /** Backends whose cover this instance already pushed. */
@@ -382,6 +393,9 @@ export const useFileSync = (bookKey: string) => {
           case 'icloud':
             next = { ...next, icloud: { ...next.icloud, lastSyncedAt: ts } };
             break;
+          case 'dropbox':
+            next = { ...next, dropbox: { ...next.dropbox, lastSyncedAt: ts } };
+            break;
         }
       }
       setSettings(next);
@@ -403,8 +417,16 @@ export const useFileSync = (bookKey: string) => {
       `gdrive:${settings.googleDrive?.enabled}`,
       `s3:${c?.endpoint}:${c?.region}:${c?.bucket}:${c?.accessKeyId}:${c?.secretAccessKey}`,
       `onedrive:${settings.onedrive?.enabled}`,
+      `dropbox:${settings.dropbox?.enabled}`,
     ].join('|');
-  }, [activeKindsKey, settings.webdav, settings.googleDrive, settings.s3, settings.onedrive]);
+  }, [
+    activeKindsKey,
+    settings.webdav,
+    settings.googleDrive,
+    settings.s3,
+    settings.onedrive,
+    settings.dropbox,
+  ]);
 
   const [engines, setEngines] = useState<
     Array<{ kind: FileSyncBackendKind; engine: FileSyncEngine }>
@@ -473,18 +495,26 @@ export const useFileSync = (bookKey: string) => {
   const pushNow = useCallback(async () => {
     if (!isReady) return;
     if (useReaderStore.getState().getViewState(bookKey)?.previewMode) return;
-    const storedConfig = getConfig(bookKey);
     const book = getBookData(bookKey)?.book;
-    if (!storedConfig || !book) return;
-    const config = await withCurrentXPointer(storedConfig);
+    if (!book) return;
 
     const pushedKinds: FileSyncBackendKind[] = [];
+    let isWaiting = false;
     for (const { kind, engine } of engines) {
       if (!allowsPush(kind)) continue;
       const ps = sliceFor(kind);
       const wantProgress = ps?.syncProgress ?? true;
       const wantNotes = ps?.syncNotes ?? true;
       if (!wantProgress && !wantNotes) continue;
+      // Read per backend: a pull can merge a place while another upload runs.
+      const storedConfig = getConfig(bookKey);
+      if (!storedConfig) break;
+      // It would go over a place there that couldn't be read.
+      if (allowsPull(kind) && !pulledRef.current.has(engine) && isFirstOpenPage(storedConfig)) {
+        isWaiting = true;
+        continue;
+      }
+      const config = await withCurrentXPointer(storedConfig);
       try {
         await engine.pushBookConfig(book, config, ensureDeviceId(kind), {
           blind: !allowsPull(kind),
@@ -524,7 +554,7 @@ export const useFileSync = (bookKey: string) => {
       }
     }
     if (pushedKinds.length > 0) {
-      dirtyRef.current = false;
+      dirtyRef.current = isWaiting;
       await updateLastSyncedAt(pushedKinds, Date.now());
     }
   }, [
@@ -535,6 +565,7 @@ export const useFileSync = (bookKey: string) => {
     getBookData,
     withCurrentXPointer,
     allowsPush,
+    allowsPull,
     sliceFor,
     pairingFor,
     ensureDeviceId,
@@ -618,99 +649,146 @@ export const useFileSync = (bookKey: string) => {
   }, [isReady, engines, bookKey, getBookData, allowsPush, handleSyncError]);
 
   /**
-   * Pull, merge, and persist from every backend that allows it, CHAINING the
-   * merges: each backend merges on top of the config the previous backend
-   * already merged, so the final config reflects every mirror. Pulling all of
-   * them against the ORIGINAL local config and keeping one result would
-   * silently drop whichever mirror lost the race. Returns `true` when at
-   * least one backend had a payload to merge.
-   *
-   * Sub-toggle masking happens INSIDE the loop, per backend: `pullBookConfig`
-   * merges a backend's WHOLE remote into `working` regardless of that
-   * backend's own `syncProgress` / `syncNotes` toggles, so a backend that
-   * opted out of a field must have that field reverted to its pre-merge value
-   * right after its own merge — otherwise its remote data for an opted-out
-   * field rides in on a sibling backend's opt-in (a union computed once at
-   * the end would let exactly that happen).
+   * Download every enabled backend's config, then merge against the current
+   * store. Reading progress, annotations and settings can change while any
+   * of the providers or the sync timestamp save is in flight.
    */
   const pullNow = useCallback(async (): Promise<boolean> => {
     if (!isReady) return false;
-    const config = getConfig(bookKey);
     const book = getBookData(bookKey)?.book;
-    if (!config || !book) return false;
+    if (!book || !getConfig(bookKey)) return false;
 
-    let working = config;
-    let applied = false;
-    let mergedNotes: BookNote[] | undefined;
-    let remoteXPointer: string | undefined;
-    let remoteDeviceName: string | undefined;
-    const pulledKinds: FileSyncBackendKind[] = [];
-
+    const bookDoc = isFeedBook(book) ? getBookData(bookKey)?.bookDoc : undefined;
+    const isMissing = (location?: string) =>
+      !!bookDoc && !!location && lacksArticle(bookDoc, location);
+    const reportPullError = (kind: FileSyncBackendKind, wantProgress: boolean, error: unknown) => {
+      recordFlow({
+        ...flowOf(kind, wantProgress),
+        direction: 'pull',
+        bookTitle: book.title,
+        error: describeError(error),
+      });
+      handleSyncError(kind, 'file sync pull failed', error);
+    };
+    const pulled: {
+      kind: FileSyncBackendKind;
+      engine: FileSyncEngine;
+      wantProgress: boolean;
+      wantNotes: boolean;
+      remotes: RemoteBookConfig[];
+    }[] = [];
     for (const { kind, engine } of engines) {
       if (!allowsPull(kind)) continue;
       const ps = sliceFor(kind);
       const wantProgress = ps?.syncProgress ?? true;
       const wantNotes = ps?.syncNotes ?? true;
       if (!wantProgress && !wantNotes) continue;
-      const before = working;
       try {
-        const result = await engine.pullBookConfig(book, working, pairingFor(kind));
-        recordFlow({
-          ...flowOf(kind, wantProgress),
-          direction: 'pull',
-          bookTitle: book.title,
-          count: result.changed ? 1 : 0,
-        });
+        const own = await engine.readBookConfig(book);
+        // Fork: paired copies merge after this file's own config.
+        const pairing = pairingFor(kind);
+        const paired = pairing ? await engine.pullPairedConfigs(book, pairing) : [];
+        const remotes = own ? [own, ...paired] : paired;
         lastPulledAtRef.current = Date.now();
-        // This backend's getAccessToken succeeded — clear its own
-        // expired-session notice without touching a sibling's.
         authNotifiedRef.current.delete(kind);
-        pulledKinds.push(kind);
-        if (!result.applied || !result.mergedConfig) continue;
-        applied = true;
-        let merged = result.mergedConfig;
-        // Revert the fields this backend opted out of back to their
-        // pre-merge value, so its remote data for them never enters `working`.
-        if (!wantProgress) {
-          merged = {
-            ...merged,
-            progress: before.progress,
-            location: before.location,
-            xpointer: before.xpointer,
-          };
-        } else {
-          if (result.remoteXPointer) remoteXPointer = result.remoteXPointer;
-          if (result.remoteDeviceName) remoteDeviceName = result.remoteDeviceName;
-        }
-        if (!wantNotes) {
-          merged = { ...merged, booknotes: before.booknotes };
-        } else if (result.mergedNotes) {
-          mergedNotes = result.mergedNotes;
-        }
-        working = merged;
-      } catch (e) {
-        recordFlow({
-          ...flowOf(kind, wantProgress),
-          direction: 'pull',
-          bookTitle: book.title,
-          error: describeError(e),
-        });
-        handleSyncError(kind, 'file sync pull failed', e);
+        pulled.push({ kind, engine, wantProgress, wantNotes, remotes });
+      } catch (error) {
+        reportPullError(kind, wantProgress, error);
       }
     }
 
-    if (pulledKinds.length > 0) await updateLastSyncedAt(pulledKinds, Date.now());
-    if (!applied) return false;
+    if (pulled.length)
+      await updateLastSyncedAt(
+        pulled.map(({ kind }) => kind),
+        Date.now(),
+      );
+    // Every merge runs against the config as it is now, after the last read.
+    const mergeAll = (start: BookConfig) => {
+      let working = start;
+      let applied = false;
+      let mergedNotes: BookNote[] | undefined;
+      let remoteXPointer: string | undefined;
+      let remoteDeviceName: string | undefined;
+      const changedKinds = new Set<FileSyncBackendKind>();
+      const errors = new Map<FileSyncBackendKind, unknown>();
+      for (const { kind, wantProgress, wantNotes, remotes } of pulled) {
+        if (remotes.length === 0) continue;
+        const before = working;
+        try {
+          const result = mergeRemoteConfigs(before, remotes);
+          const merged = result.config;
+          // Mask opt-outs before the next backend can inherit their data.
+          if (!wantProgress) {
+            merged.progress = before.progress;
+            merged.location = before.location;
+            merged.xpointer = before.xpointer;
+            merged.progressUpdatedAt = before.progressUpdatedAt;
+          } else if (
+            result.remoteXPointer ||
+            merged.location !== before.location ||
+            merged.progressUpdatedAt !== before.progressUpdatedAt
+          ) {
+            // This backend's position is the newest so far.
+            remoteXPointer = result.remoteXPointer;
+            remoteDeviceName = result.remoteDeviceName;
+          }
+          if (wantNotes) mergedNotes = result.notes;
+          else merged.booknotes = before.booknotes;
+          working = merged;
+          applied = true;
+          if (configChanged(before, working) || (wantProgress && result.remoteXPointer)) {
+            changedKinds.add(kind);
+          }
+        } catch (error) {
+          errors.set(kind, error);
+        }
+      }
+      return {
+        working,
+        applied,
+        mergedNotes,
+        remoteXPointer,
+        remoteDeviceName,
+        changedKinds,
+        errors,
+      };
+    };
 
+    let config = getConfig(bookKey);
+    if (!config) return false;
+    let result = mergeAll(config);
     // Fork: KOReader wrote the newest position as an xpointer only; turn it
-    // into a CFI here, where the book is open. If it can't be resolved, keep
-    // this device's position rather than a page number from KOReader's own
-    // pagination, which would land in the wrong place.
-    if (remoteXPointer) {
-      const cfi = await cfiFromXPointer(remoteXPointer);
+    // into a CFI here, where the book is open. That takes time in which the
+    // reader can turn a page, so merge again after it.
+    const xpointer = result.remoteXPointer;
+    const cfi = xpointer ? await cfiFromXPointer(xpointer) : null;
+    if (xpointer) {
+      config = getConfig(bookKey);
+      if (!config) return false;
+      result = mergeAll(config);
+    }
+    for (const { kind, engine, wantProgress } of pulled) {
+      if (result.errors.has(kind)) {
+        reportPullError(kind, wantProgress, result.errors.get(kind));
+        continue;
+      }
+      pulledRef.current.add(engine);
+      recordFlow({
+        ...flowOf(kind, wantProgress),
+        direction: 'pull',
+        bookTitle: book.title,
+        count: result.changedKinds.has(kind) ? 1 : 0,
+      });
+    }
+    if (!result.applied) return false;
+    let { working } = result;
+    const { mergedNotes, remoteDeviceName } = result;
+    if (result.remoteXPointer) {
       if (cfi) {
         working = { ...working, location: cfi };
       } else {
+        // Keep this device's position rather than a page number from KOReader's
+        // own pagination, which would land in the wrong place.
         working = { ...working, location: config.location, progress: config.progress };
         eventDispatcher.dispatch('hint', { bookKey, message: _('Sync failed') });
       }
@@ -721,7 +799,7 @@ export const useFileSync = (bookKey: string) => {
     // back silently; a newer one from the other device asks again.
     let conflict: SyncConflict | null = null;
     let held: HeldPosition | null = null;
-    if (remoteProgressApplied(config.location, working.location)) {
+    if (remoteProgressApplied(config.location, working.location) && !isMissing(working.location)) {
       const localFraction = progressFraction(config.progress);
       const remoteFraction = progressFraction(working.progress);
       if (remoteFraction !== undefined && needsSyncChoice(localFraction, remoteFraction)) {
@@ -773,26 +851,66 @@ export const useFileSync = (bookKey: string) => {
       }
     }
 
+    // The open book reads its view settings from the reader store, not from
+    // the stored config: a pulled book CSS (#8245) and its Read Aloud characters
+    // go there too, or the next settings change writes the old ones back. This
+    // runs before setConfig: setViewSettings also writes the stored config,
+    // and only `working` holds everything the pull merged (the page count too).
+    const liveViewSettings = getViewSettings(bookKey);
+    const stylesheets =
+      liveViewSettings &&
+      pickNewerUserStylesheets(liveViewSettings, working.viewSettings, liveViewSettings);
+    const ttsRoles =
+      liveViewSettings &&
+      pickNewerTTSRoles(liveViewSettings.ttsRoles, working.viewSettings?.ttsRoles);
+    if (liveViewSettings && (stylesheets || ttsRoles)) {
+      setViewSettings(bookKey, {
+        ...liveViewSettings,
+        ...stylesheets,
+        ...(ttsRoles && { ttsRoles }),
+      });
+    }
     if (working.location !== config.location) {
       notReadingUntilRef.current = Date.now() + REMOTE_MOVE_QUIET_MS;
     }
     setConfig(bookKey, working);
+    if (conflict && held) {
+      heldPositionRef.current = held;
+      setSyncConflict(conflict);
+    }
+    // A position in a feed article that isn't here is kept for the other devices
+    // (see setProgress), so the view can be elsewhere. It goes there once an
+    // update brings the article; a book that loads again opens there.
+    const { location } = working;
+    const isPrimary = useReaderStore.getState().getViewState(bookKey)?.isPrimary;
+    const shown = bookDoc && isPrimary && getBookProgress(bookKey)?.location;
+    const isElsewhere = !!shown && shown !== config.location;
+    if (
+      bookDoc &&
+      isMissing(location) &&
+      awaitsFeedUpdate(bookKey, bookDoc) &&
+      !(await showFeedUpdate(envConfig, bookKey))
+    ) {
+      return true;
+    }
+    const hasTurned = getConfig(bookKey)?.location !== location;
     // Parity with the native cloud sync (and KOSync): a merged remote position
     // has to move the LIVE view, not just the stored config. Writing the config
     // alone left the reader on the old page until the book was closed and
     // reopened, while the hint below already claimed the progress had been
     // applied (#5883). `working` is masked per backend, so this is skipped when
     // every pulling backend opted out of progress.
-    if (remoteProgressApplied(config.location, working.location)) {
+    if (remoteProgressApplied(config.location, location) || isElsewhere) {
       const view = getView(bookKey);
       // Don't yank the view while previewing a deep-link target — the user came
       // here to look at a specific annotation. The merged config is already
       // stored, so the next open resolves to the synced position normally.
       const previewing = useReaderStore.getState().getViewState(bookKey)?.previewMode;
-      if (view && !previewing) {
+      if (view && !previewing && !hasTurned && !isMissing(location)) {
         // `view.goTo` swallows its own resolution failures, so an unresolvable
         // remote CFI leaves the reader where it is instead of throwing here.
-        await view.goTo(working.location!);
+        notReadingUntilRef.current = Date.now() + REMOTE_MOVE_QUIET_MS;
+        await view.goTo(location!);
         // Announce only once the position is actually on screen, so the hint
         // never lies about what the user is looking at.
         eventDispatcher.dispatch('hint', {
@@ -803,10 +921,6 @@ export const useFileSync = (bookKey: string) => {
     }
     const latest = getConfig(bookKey);
     if (latest) await saveConfig(envConfig, bookKey, latest, settings);
-    if (conflict && held) {
-      heldPositionRef.current = held;
-      setSyncConflict(conflict);
-    }
     return true;
   }, [
     isReady,
@@ -816,6 +930,8 @@ export const useFileSync = (bookKey: string) => {
     getBookData,
     getView,
     getViewsById,
+    getViewSettings,
+    setViewSettings,
     setConfig,
     saveConfig,
     allowsPull,
@@ -881,6 +997,13 @@ export const useFileSync = (bookKey: string) => {
     debouncedPush();
   }, [debouncedPush]);
 
+  // A first page waits for a pull that works (see pushNow). When no place came
+  // with it, the page goes out now: nothing else would send it.
+  const pullAgain = useCallback(async () => {
+    await syncRefs.current.pullNow();
+    if (dirtyRef.current && isFirstOpenPage(getConfig(bookKey))) await syncRefs.current.pushNow();
+  }, [bookKey, getConfig]);
+
   // Pull once on book open (waiting for a known location), then push if the
   // remote was empty so the per-book directory is created on first use. The
   // book-file/cover uploads ride along on the same trigger.
@@ -892,7 +1015,8 @@ export const useFileSync = (bookKey: string) => {
     if (Date.now() - lastPulledAtRef.current < OPEN_PULL_SKIP_MS) return;
     (async () => {
       const merged = await syncRefs.current.pullNow();
-      if (!merged) {
+      // Still the first page: no place came, and a push may have been held back.
+      if (!merged || isFirstOpenPage(getConfig(bookKey))) {
         dirtyRef.current = true;
         await syncRefs.current.pushNow();
       }
@@ -1062,6 +1186,12 @@ export const useFileSync = (bookKey: string) => {
   }, [bookKey, engines, getBookData, getConfig, allowsPull, pairingFor, deviceIdFor, deviceName]);
 
   const closeDeviceList = useCallback(() => setDeviceList(null), []);
+  // Applying the book's own CSS (#8245) or changing its Read Aloud characters
+  // turns no page, so it schedules its own push.
+  useEffect(() => {
+    if (!isReady || !(stylesheetsUpdatedAt || ttsRolesUpdatedAt)) return;
+    markDirtyAndSchedule();
+  }, [isReady, stylesheetsUpdatedAt, ttsRolesUpdatedAt, markDirtyAndSchedule]);
 
   // Booknote mutations: hash on length + max(updatedAt, deletedAt) so a pure
   // re-render with a fresh array reference doesn't fire a push.
@@ -1097,7 +1227,7 @@ export const useFileSync = (bookKey: string) => {
       if (event.detail?.bookKey && event.detail.bookKey !== bookKey) return;
       lastPulledAtRef.current = 0;
       hasPulledOnce.current = false;
-      syncRefs.current.pullNow();
+      void pullAgain();
     };
     eventDispatcher.on('push-file-sync', handlePush);
     eventDispatcher.on('pull-file-sync', handlePull);
@@ -1107,14 +1237,14 @@ export const useFileSync = (bookKey: string) => {
       eventDispatcher.off('pull-file-sync', handlePull);
       eventDispatcher.off('flush-file-sync', handlePush);
     };
-  }, [bookKey, debouncedPush]);
+  }, [bookKey, debouncedPush, pullAgain]);
 
   // Window blur ⇒ push pending changes. Window focus ⇒ pull (cooldown-gated).
   useWindowActiveChanged((isActive) => {
     if (!isReady) return;
     if (isActive) {
       if (Date.now() - lastPulledAtRef.current < PULL_COOLDOWN_MS) return;
-      syncRefs.current.pullNow();
+      void pullAgain();
     } else if (dirtyRef.current) {
       debouncedPush.flush();
     }

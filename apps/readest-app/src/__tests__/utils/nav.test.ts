@@ -112,6 +112,15 @@ describe('navigateToReader', () => {
     expect(url).toContain('ids=book1%2Bbook2');
   });
 
+  test('replaces the current entry when asked', () => {
+    const router = mockRouter();
+    navigateToReader(router, ['book1'], '', { scroll: false, replace: true });
+
+    expect(router.push).not.toHaveBeenCalled();
+    expect(router.replace).toHaveBeenCalledTimes(1);
+    expect(router.replace.mock.calls[0]![0]).toContain('ids=book1');
+  });
+
   test('navigates to /reader/id for web platform (non-PWA)', () => {
     vi.mocked(isWebAppPlatform).mockReturnValue(true);
     vi.mocked(isPWA).mockReturnValue(false);
@@ -503,6 +512,26 @@ describe('showReaderWindow', async () => {
     vi.mocked(osVersion).mockReturnValue('10.0');
     await showReaderWindow(appService as never, ['book1']);
     expect(vi.mocked(WebviewWindow).mock.calls.at(-1)![1]!.shadow).toBe(true);
+  });
+});
+
+// WebView2 drops touchpad pinches unless its zoom is on. Elsewhere the option
+// adds Ctrl+Plus and Ctrl+Minus zoom to the app (#9107).
+describe('touchpad pinches', () => {
+  test.each([
+    ['windows', true],
+    ['macos', false],
+    ['linux', false],
+  ])('reach the windows opened on %s: %s', async (osPlatform, enabled) => {
+    const appService = makeAppService(osPlatform === 'macos');
+    appService['osPlatform'] = osPlatform;
+    WebviewWindowCtor.getByLabel.mockResolvedValue(null);
+
+    await showReaderWindow(appService as never, ['book1']);
+    await ensureMainLibraryWindow(appService as never);
+
+    const options = vi.mocked(WebviewWindow).mock.calls.map(([, options]) => options!);
+    expect(options.map((o) => o.zoomHotkeysEnabled)).toEqual([enabled, enabled]);
   });
 });
 

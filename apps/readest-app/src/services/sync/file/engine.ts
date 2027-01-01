@@ -1,6 +1,9 @@
 import { Book, BookConfig, BookNote } from '@/types/book';
 import type { ProgressHandler } from '@/utils/transfer';
 import { isAudiobook } from '@/utils/audiobook';
+import { isFirstOpenPage } from '@/utils/positionTime';
+import { pickNewerTTSRoles } from '@/utils/ttsRoles';
+import { isBookOrbitSyncedBook } from '@/services/bookorbit/librarySync';
 import { FileEntry, FileHead, FileSyncError, FileSyncProvider } from './provider';
 import { LocalStore } from './localStore';
 import {
@@ -44,11 +47,13 @@ import {
   isRemoteBookClockNewer,
   isRemoteBookRowNewer,
   isRemoteBookMissingLocally,
-  mergeBookConfig,
+  configChanged,
   mergeBookMetadata,
   mergeNotes,
+  mergeRemoteConfigs,
+  noteStamp,
   remotePositionClock,
-  remotePositionWins,
+  isRemoteCoverNewer,
   resolvePublishedBook,
   shouldApplyRemoteBookMetadata,
 } from './merge';
@@ -61,28 +66,6 @@ export interface PairingOptions {
   /** This file's content fingerprint; only copies with the same one pair. */
   contentFingerprint: string;
 }
-
-/**
- * Fork: the xpointer of a position written by KOReader, which has no CFI. A
- * Readest write carries a location (and an xpointer beside it), so this is
- * undefined for it.
- */
-const xpointerOnlyPosition = (remote: RemoteBookConfig): string | undefined => {
-  const { location, xpointer } = remote.config;
-  return !location && xpointer ? xpointer : undefined;
-};
-
-const noteStamp = ({ id, updatedAt, deletedAt }: BookNote) =>
-  `${id}:${updatedAt}:${deletedAt ?? 0}`;
-
-/** Whether a merge changed what this device has, not just read the remote. */
-const configChanged = (local: BookConfig, merged: BookConfig, notes: BookNote[]) => {
-  if (merged.location !== local.location) return true;
-  if (merged.progress?.[0] !== local.progress?.[0]) return true;
-  if (!sameFurthest(merged.furthest, local.furthest)) return true;
-  const known = new Set((local.booknotes ?? []).map(noteStamp));
-  return notes.length !== known.size || notes.some((note) => !known.has(noteStamp(note)));
-};
 
 export interface PullResult {
   /** True when the remote had a config and we merged something into local. */
@@ -352,6 +335,12 @@ export class FileSyncEngine {
     }
   }
 
+  /** Read the remote config without taking a snapshot of the local one. */
+  async readBookConfig(book: Book) {
+    const path = buildBookConfigPath(this.provider.rootPath, book.hash);
+    return parseRemotePayload(await this.provider.readText(path));
+  }
+
   /**
    * Pull `<rootPath>/Readest/books/<hash>/config.json`, merge into the
    * provided local config, and return the merged result. The caller writes
@@ -363,35 +352,16 @@ export class FileSyncEngine {
     localConfig: BookConfig,
     pairing?: PairingOptions,
   ): Promise<PullResult> {
-    const path = buildBookConfigPath(this.provider.rootPath, book.hash);
-    const remote = parseRemotePayload(await this.provider.readText(path));
-    // Fork: paired copies merge after this file's own config. Each merge is
-    // last-writer-wins on updatedAt, so the newest position across all copies
-    // ends up on top, and notes are unioned by id.
+    const remote = await this.readBookConfig(book);
     const paired = pairing ? await this.pullPairedConfigs(book, pairing) : [];
     if (!remote && paired.length === 0) return { applied: false };
-    let config = localConfig;
-    let notes: BookNote[] = localConfig.booknotes ?? [];
-    let remoteXPointer: string | undefined;
-    let remoteDeviceName: string | undefined;
-    for (const r of remote ? [remote, ...paired] : paired) {
-      // Same tie rule as mergeBookConfig: the remote's scalars win at >=. A tie
-      // with the same xpointer is a KOReader position this device already
-      // took (the merge copied its stamp and xpointer here), so it isn't
-      // converted again on every pull.
-      const remoteWins = remotePositionWins(config, r);
-      const alreadyTaken =
-        remotePositionClock(r) === config.progressUpdatedAt &&
-        r.config.xpointer === config.xpointer;
-      ({ config, notes } = mergeBookConfig(config, r));
-      if (remoteWins) {
-        remoteXPointer = alreadyTaken ? undefined : xpointerOnlyPosition(r);
-        remoteDeviceName = r.writerDeviceName;
-      }
-    }
+    const { config, notes, remoteXPointer, remoteDeviceName } = mergeRemoteConfigs(
+      localConfig,
+      remote ? [remote, ...paired] : paired,
+    );
     return {
       applied: true,
-      changed: configChanged(localConfig, config, notes) || remoteXPointer !== undefined,
+      changed: configChanged(localConfig, config) || remoteXPointer !== undefined,
       mergedConfig: config,
       mergedNotes: notes,
       remoteDeviceId: remote?.writerDeviceId ?? paired[0]?.writerDeviceId,
@@ -591,11 +561,23 @@ export class FileSyncEngine {
       const notes = mergeNotes(remote.booknotes ?? [], config.booknotes ?? []);
       const known = new Set((remote.booknotes ?? []).map(noteStamp));
       const noNewNotes = notes.length === known.size && notes.every((n) => known.has(noteStamp(n)));
-      if (noNewNotes && sameFurthest(furthest, remoteFurthest)) return;
+      // The book's own CSS and its Read Aloud characters have clocks of their
+      // own, so they travel even when this device's position doesn't.
+      const newerStyles =
+        (payload.userStylesheets?.userStylesheetsUpdatedAt ?? 0) >
+        (remote.userStylesheets?.userStylesheetsUpdatedAt ?? 0);
+      const userStylesheets = newerStyles ? payload.userStylesheets : remote.userStylesheets;
+      const newerRoles = pickNewerTTSRoles(remote.ttsRoles, payload.ttsRoles);
+      const ttsRoles = newerRoles ?? remote.ttsRoles;
+      if (noNewNotes && !newerStyles && !newerRoles && sameFurthest(furthest, remoteFurthest)) {
+        return;
+      }
       body = JSON.stringify({
         ...payload,
         config: { ...remote.config, ...(furthest ? { furthest } : {}) },
         booknotes: notes,
+        ...(userStylesheets ? { userStylesheets } : {}),
+        ...(ttsRoles ? { ttsRoles } : {}),
         writerDeviceId: remote.writerDeviceId,
         ...(remote.writerDeviceName ? { writerDeviceName: remote.writerDeviceName } : {}),
         writerVersion: remote.writerVersion,
@@ -629,7 +611,8 @@ export class FileSyncEngine {
     // ABS books stream from the server and never have a local file to push —
     // guard here too, not just in syncLibrary's needsFilePush, since this is
     // also called directly by the explicit per-book Upload action.
-    if (isAudiobook(book)) return { uploaded: false, reason: 'no-source' };
+    if (isAudiobook(book) || isBookOrbitSyncedBook(book))
+      return { uploaded: false, reason: 'no-source' };
     const dirPath = buildBookDirPath(this.provider.rootPath, book.hash);
     const path = buildBookFilePath(this.provider.rootPath, book);
     const dirs = [...ancestorsOf(`${dirPath}/.placeholder`), dirPath];
@@ -988,6 +971,7 @@ export class FileSyncEngine {
     const needsFilePush = (book: Book): boolean =>
       options.syncBooks &&
       !isAudiobook(book) &&
+      !isBookOrbitSyncedBook(book) &&
       (fullSync ||
         (!uploadedHashes.has(book.hash) &&
           hasLocalFile(book) &&
@@ -1060,13 +1044,28 @@ export class FileSyncEngine {
           // Re-pull the cover so a changed cover travels with the metadata. The
           // subsequent push-side pushBookCover HEAD/size short-circuit then
           // matches (local now equals remote), so we never bounce it back up.
-          if (bytesMayHaveMoved) {
+          // Not when this device holds the newer cover edit (arguments swapped
+          // on purpose): the remote cover.png is the older one then, and the
+          // push loop uploads ours over it (#8757).
+          if (bytesMayHaveMoved && !isRemoteCoverNewer(rb, local)) {
+            let coverSaved = false;
             try {
               const coverBytes = await this.pullBookCover(rb.hash);
-              if (coverBytes) await this.store.saveBookCover(merged, coverBytes);
+              if (coverBytes) {
+                await this.store.saveBookCover(merged, coverBytes);
+                coverSaved = true;
+              }
             } catch (e) {
               noteAbort(e);
               console.warn('file sync: metadata cover pull failed', rb.hash, e);
+            }
+            // Only adopt a peer's newer cover identity once its bytes are on
+            // disk. Otherwise the row would name a cover this device doesn't
+            // hold, the next run would not retry the pull, and the push loop
+            // would treat the stale local cover.png as current (#8757).
+            if (!coverSaved && isRemoteCoverNewer(local, rb)) {
+              merged.coverHash = local.coverHash;
+              merged.coverUpdatedAt = local.coverUpdatedAt;
             }
           }
           // Incremental only: the per-book push loop below skips remote-newer
@@ -1165,7 +1164,10 @@ export class FileSyncEngine {
         async (rb) => {
           const local = allBooksMap.get(rb.hash)!;
           try {
-            if (await this.store.loadBookCover(local)) return;
+            const hasCover = this.store.hasBookCover
+              ? await this.store.hasBookCover(local)
+              : !!(await this.store.loadBookCover(local));
+            if (hasCover) return;
             const coverBytes = await this.pullBookCover(rb.hash);
             if (!coverBytes) return;
             const repaired: Book = { ...local, coverDownloadedAt: Date.now() };
@@ -1264,7 +1266,12 @@ export class FileSyncEngine {
       }
 
       // 2) Also scan the books/ directory so legacy uploads (no library.json
-      //    entry) and index/disk drift are still picked up.
+      //    entry) and index/disk drift are still picked up. A folder the index
+      //    tombstones is neither: re-adding it as a new "Unknown" book would
+      //    stamp a fresh updatedAt and undo the deletion on every device.
+      const remoteTombstones = new Set(
+        (remoteIndex?.books ?? []).filter((rb) => rb.deletedAt).map((rb) => rb.hash),
+      );
       try {
         const booksDirPath = `${buildBasePath(this.provider.rootPath)}/${SYNC_BOOKS_DIR}`;
         const dirEntries = await this.provider.list(booksDirPath);
@@ -1272,7 +1279,7 @@ export class FileSyncEngine {
         for (const entry of dirEntries) {
           if (!entry.isDirectory) continue;
           remoteHashDirs.add(entry.name);
-          if (!allBooksMap.has(entry.name)) {
+          if (!allBooksMap.has(entry.name) && !remoteTombstones.has(entry.name)) {
             candidateHashes.add(entry.name);
           }
         }
@@ -1433,6 +1440,10 @@ export class FileSyncEngine {
         (configChanged(b) || needsFilePush(b)),
     );
     result.totalBooks = booksToPush.length;
+    // Covers whose upload failed this run. The index keeps naming the cover the
+    // remote still holds, so peers don't adopt one that never arrived and the
+    // next run, still cover-newer, retries the upload (#8757).
+    const pendingCovers = new Set<string>();
 
     if (canPush && booksToPush.length > 0) {
       let pushStarted = 0;
@@ -1467,6 +1478,8 @@ export class FileSyncEngine {
                       await this.store.saveBookConfig(book, pull.mergedConfig);
                     }
                   } catch (e) {
+                    // It would go over a place there that couldn't be read.
+                    if (!config.location || isFirstOpenPage(config)) throw e;
                     console.warn('file sync: config pull-merge failed', book.hash, e);
                   }
                 }
@@ -1479,14 +1492,22 @@ export class FileSyncEngine {
               // Covers ride along with the config-level sync, NOT with syncBooks:
               // the receiving device can't regenerate them without the book bytes.
               // Failures here are warnings, not hard failures.
-              try {
-                const coverResult = await this.pushBookCover(book);
-                if (coverResult.uploaded) {
-                  result.coversUploaded += 1;
-                  syncedHashes.add(book.hash);
+              // Never push over a newer cover edit from a peer (#8757). The
+              // size-only idempotency check in pushBookCover cannot tell which
+              // copy is newer, and Full Sync reaches every book, so without this
+              // a device holding an old cover.png overwrote the new one.
+              const coverRow = allBooksMap.get(book.hash) ?? book;
+              if (!isRemoteCoverNewer(coverRow, remoteByHash.get(book.hash))) {
+                try {
+                  const coverResult = await this.pushBookCover(book);
+                  if (coverResult.uploaded) {
+                    result.coversUploaded += 1;
+                    syncedHashes.add(book.hash);
+                  }
+                } catch (e) {
+                  pendingCovers.add(book.hash);
+                  console.warn('file sync: cover failed', book.hash, e);
                 }
-              } catch (e) {
-                console.warn('file sync: cover failed', book.hash, e);
               }
             }
             if (needsFilePush(book)) {
@@ -1551,7 +1572,13 @@ export class FileSyncEngine {
           // TIED, is what emptied every peer's shelf (#5911 / #5912). Pure
           // in-memory over a map this push already walks: no request, no
           // library write, incremental sync stays O(changed).
-          indexByHash.set(rb.hash, resolvePublishedBook(local, rb));
+          const published = resolvePublishedBook(local, rb);
+          indexByHash.set(
+            rb.hash,
+            pendingCovers.has(rb.hash)
+              ? { ...published, coverHash: rb.coverHash, coverUpdatedAt: rb.coverUpdatedAt }
+              : published,
+          );
         }
       }
 
@@ -1563,6 +1590,12 @@ export class FileSyncEngine {
       // the authorization to this deletion and rejects a stale marker left by a
       // prior delete/re-import cycle. Discovery scoping still avoids repeated
       // DELETEs, and send mode (which never lists) remains a safe no-op.
+      //
+      // A run that skipped discovery has no listing, so it leaves the folder
+      // alone. A successful index push drops the cached index below, so the
+      // next two-way run lists again and cleans up. Deleting straight away
+      // would act on an index read at the start of this run, from a path that
+      // never looked at the server's folders.
       const dirsToGc = Array.from(remoteHashDirs).filter((hash) => {
         const book = indexByHash.get(hash);
         return !!book?.deletedAt && book.fileSyncDeletionRequestedAt === book.deletedAt;
@@ -1622,7 +1655,10 @@ export class FileSyncEngine {
           const r = remoteAllByHash.get(b.hash);
           if (!r) return true;
           if (!!r.deletedAt !== !!b.deletedAt) return true;
-          if ((r.fileSyncDeletionRequestedAt ?? 0) !== (b.fileSyncDeletionRequestedAt ?? 0))
+          // Compare what would be published: an older local tombstone yields to
+          // the remote one, and that alone is not a change worth pushing.
+          const published = resolvePublishedBook(b, r);
+          if ((r.fileSyncDeletionRequestedAt ?? 0) !== (published.fileSyncDeletionRequestedAt ?? 0))
             return true;
           // Local row newer on any clock — a group-only edit leaves updatedAt
           // alone (#6414) but still has to reach library.json.

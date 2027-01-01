@@ -6,6 +6,7 @@ import { useRouter } from 'next/navigation';
 import { IoArrowBack } from 'react-icons/io5';
 
 import { useAuth } from '@/context/AuthContext';
+import { useAppShellVisible } from '@/context/AppShellContext';
 import { supabase } from '@/utils/supabase';
 import { useEnv } from '@/context/EnvContext';
 import { useTheme } from '@/hooks/useTheme';
@@ -24,6 +25,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { handleAuthCallback, parseOAuthCallbackUrl } from '@/helpers/auth';
 import { getUserProfilePlan } from '@/utils/access';
 import { getHorizontalInsetStyle } from '@/utils/insets';
+import { notifyLaunchReady } from '@/utils/launchReady';
 import { checkSignInDeviceLimit, hasDeviceLimit, signOutSyncDevice } from '@/libs/syncDevices';
 import type { SyncDevice, SyncDevicesResponse } from '@/utils/syncDevices';
 import { getAppleIdAuth, Scope } from './utils/appleIdAuth';
@@ -84,6 +86,7 @@ export default function AuthPage() {
   const headerRef = useRef<HTMLDivElement>(null);
 
   useTheme({ systemUIVisible: false });
+  const appShellVisible = useAppShellVisible();
   // The OAuth return and any deep link land here cold; hydrate before the
   // Readest Cloud opt-in or handleGoBack's keepLogin write reads the store.
   const settingsLoaded = useEnsureSettingsLoaded();
@@ -416,6 +419,10 @@ export default function AuthPage() {
     setIsMounted(true);
   }, []);
 
+  useEffect(() => {
+    if (appShellVisible) notifyLaunchReady();
+  }, [appShellVisible]);
+
   if (!isMounted) {
     return null;
   }
@@ -463,11 +470,12 @@ export default function AuthPage() {
             onClick={handleGoBack}
             className={clsx('btn btn-ghost h-12 min-h-12 w-12 p-0 sm:h-8 sm:min-h-8 sm:w-8')}
           >
-            <IoArrowBack className='text-base-content' />
+            <IoArrowBack className='text-base-content rtl:-scale-x-100' />
           </button>
 
           {appService?.hasWindowBar && (
             <WindowButtons
+              className='[--window-edge-gap:24px]'
               headerRef={headerRef}
               showMinimize={!isTrafficLightVisible}
               showMaximize={!isTrafficLightVisible}
@@ -510,7 +518,7 @@ export default function AuthPage() {
         onClick={handleGoBack}
         className='btn btn-ghost fixed start-6 top-6 z-20 h-8 min-h-8 w-8 p-0'
       >
-        <IoArrowBack className='text-base-content' />
+        <IoArrowBack className='text-base-content rtl:-scale-x-100' />
       </button>
       {heldSignIn ? (
         <DeviceLimitPanel

@@ -1,7 +1,7 @@
 'use client';
 
 import clsx from 'clsx';
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { MdSearch } from 'react-icons/md';
 import { useEnv } from '@/context/EnvContext';
 import { useThemeStore } from '@/store/themeStore';
@@ -20,6 +20,7 @@ import { eventDispatcher } from '@/utils/event';
 import Spinner from '@/components/Spinner';
 import Alert from '@/components/Alert';
 import { isBookDataFileKey } from '@/utils/bookDataKey';
+import SearchInput from '@/components/SearchInput';
 
 const StorageManager = () => {
   const _ = useTranslation();
@@ -39,9 +40,15 @@ const StorageManager = () => {
   const [sortOrder, setSortOrder] = useState<'asc' | 'desc'>('desc');
   const [showConfirmDelete, setShowConfirmDelete] = useState(false);
   const [expandedBooks, setExpandedBooks] = useState<Set<string>>(new Set());
+  const [filesFailed, setFilesFailed] = useState(false);
+  const [statsFailed, setStatsFailed] = useState(false);
+  const latestList = useRef(0);
+  const latestStats = useRef<Promise<StorageStats> | null>(null);
 
   const loadFiles = useCallback(async () => {
+    const request = ++latestList.current;
     setLoading(true);
+    setFilesFailed(false);
     try {
       const params: ListFilesParams = {
         page: currentPage,
@@ -55,36 +62,58 @@ const StorageManager = () => {
       }
 
       const response = await listFiles(params);
+      if (request !== latestList.current) return;
       setFiles(response.files);
       setTotalPages(response.totalPages);
       setFilesLoaded(true);
     } catch (error) {
+      if (request !== latestList.current) return;
       console.error('Failed to load files:', error);
+      setFilesFailed(true);
+      setFilesLoaded(false);
       eventDispatcher.dispatch('toast', {
         type: 'info',
         message: _('Failed to load files'),
       });
     } finally {
-      setLoading(false);
+      if (request === latestList.current) setLoading(false);
     }
   }, [currentPage, sortBy, sortOrder, searchQuery, _]);
 
   const loadStats = useCallback(async () => {
-    setLoading(true);
+    const request = getStorageStats();
+    latestStats.current = request;
+    setStatsFailed(false);
     try {
-      const statsData = await getStorageStats();
+      const statsData = await request;
+      if (request !== latestStats.current) return;
       setStats(statsData);
     } catch (error) {
+      if (request !== latestStats.current) return;
+      latestStats.current = null;
       console.error('Failed to load stats:', error);
-    } finally {
-      setLoading(false);
+      setStatsFailed(true);
     }
   }, []);
 
-  useEffect(() => {
+  const retry = () => {
     loadFiles();
     loadStats();
+  };
+
+  useEffect(() => {
+    loadFiles();
+    // Search, sort and pagination only need new totals if the last request failed.
+    if (!latestStats.current) loadStats();
   }, [loadFiles, loadStats]);
+
+  useEffect(() => {
+    // A request can give up long after it was replaced or the page was left.
+    return () => {
+      latestList.current++;
+      latestStats.current = null;
+    };
+  }, []);
 
   // Group files by their natural row identity:
   //   - book_hash for book uploads
@@ -223,9 +252,9 @@ const StorageManager = () => {
       appService.saveLibraryBooks(library);
 
       if (result.deletedCount > 0) {
-        await loadFiles();
-        await loadStats();
         setSelectedFiles(new Set());
+        loadStats();
+        await loadFiles();
 
         eventDispatcher.dispatch('toast', {
           type: 'info',
@@ -245,9 +274,10 @@ const StorageManager = () => {
         type: 'info',
         message: _('Failed to delete files'),
       });
+      // The server can remove the files and its answer still not arrive.
+      loadStats();
     } finally {
       setLoading(false);
-      setShowConfirmDelete(false);
     }
   };
 
@@ -281,6 +311,12 @@ const StorageManager = () => {
   };
 
   const isAllSelected = files.length > 0 && selectedFiles.size === files.length;
+
+  const retryButton = (
+    <button type='button' className='btn btn-contrast btn-sm' onClick={retry}>
+      {_('Retry')}
+    </button>
+  );
 
   return (
     <div className='flex flex-col gap-6'>
@@ -321,6 +357,11 @@ const StorageManager = () => {
             />
           </div>
         </div>
+      ) : statsFailed ? (
+        <div className='bg-base-100 border-base-300 eink-bordered flex items-center justify-between gap-2 rounded-lg border p-4'>
+          <h3 className='text-base-content text-lg font-semibold'>{_('Cloud Storage Usage')}</h3>
+          {retryButton}
+        </div>
       ) : (
         <div className='bg-base-100 border-base-300 rounded-lg border p-4'>
           <div className='skeleton mb-4 h-6 w-32'></div>
@@ -349,12 +390,11 @@ const StorageManager = () => {
                 submitSearch();
               }}
             >
-              <input
-                type='search'
+              <SearchInput
                 placeholder={_('Search files...')}
                 aria-label={_('Search files...')}
                 value={searchInput}
-                onChange={(e) => setSearchInput(e.target.value)}
+                onChange={setSearchInput}
                 onKeyDown={(e) => {
                   // Enter commits the IME candidate; it must not submit too.
                   if (e.key === 'Enter' && e.nativeEvent.isComposing) {
@@ -405,6 +445,13 @@ const StorageManager = () => {
 
         {loading && <Spinner loading />}
 
+        {filesFailed && (
+          <div role='alert' className='flex items-center justify-between gap-2 p-4 text-sm'>
+            {_('Failed to load files')}
+            {retryButton}
+          </div>
+        )}
+
         {/* Files List - Grouped by Book */}
         <div className='w-full'>
           <table className='table-sm table w-full [&_td]:px-2 [&_td]:py-1 [&_th]:px-2 [&_th]:py-1'>
@@ -429,7 +476,7 @@ const StorageManager = () => {
             <tbody>
               {!filesLoaded ? (
                 <>
-                  {[...Array(5)].map((_, i) => (
+                  {[...Array(filesFailed ? 0 : 5)].map((_, i) => (
                     <tr key={i}>
                       <td className='min-w-16'>
                         <div className='skeleton h-5 w-5'></div>
@@ -497,7 +544,7 @@ const StorageManager = () => {
                           <div className='flex flex-col'>
                             <div className='flex items-center gap-2'>
                               <span className='text-base-content block max-w-full truncate font-medium'>
-                                {getFileName(mainFile.file_key)}
+                                {mainFile.book_title || getFileName(mainFile.file_key)}
                               </span>
                               {hasMultipleFiles && (
                                 <span className='text-base-content/60 shrink-0 whitespace-nowrap text-xs'>
@@ -524,7 +571,7 @@ const StorageManager = () => {
                         bookFiles.map((file) => (
                           <tr key={file.file_key} className='hover:bg-base-200 bg-base-200/50'>
                             <td>
-                              <div className='pl-4'>
+                              <div className='ps-4'>
                                 <input
                                   type='checkbox'
                                   checked={selectedFiles.has(file.file_key)}

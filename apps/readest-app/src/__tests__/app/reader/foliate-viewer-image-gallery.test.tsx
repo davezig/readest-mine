@@ -44,7 +44,11 @@ vi.mock('@/store/themeStore', () => {
   return { useThemeStore: Object.assign(useThemeStore, { getState: () => state }) };
 });
 vi.mock('@/store/customFontStore', () => ({
-  useCustomFontStore: () => ({ getLoadedFonts: () => [], getAvailableFonts: () => [] }),
+  useCustomFontStore: () => ({
+    getLoadedFonts: () => [],
+    getAvailableFonts: () => [],
+    loadUsedFonts: async () => {},
+  }),
 }));
 vi.mock('@/context/EnvContext', () => ({ useEnv: () => ({}) }));
 vi.mock('next/navigation', () => ({ useSearchParams: () => null }));
@@ -99,6 +103,7 @@ vi.mock('@/app/reader/hooks/useIframeEvents', () => ({
     gallery.pressImage = onImage;
   },
 }));
+vi.mock('@/app/reader/hooks/useFormFields', () => ({ useFormFields: () => {} }));
 vi.mock('@/app/reader/hooks/useCapturedTurn', () => ({
   useCapturedTurn: () => {},
   applyPageTurnAttributes: () => {},

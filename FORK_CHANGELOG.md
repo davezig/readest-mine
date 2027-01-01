@@ -5,6 +5,19 @@ does and why. The Fork release workflow puts the entries added since the last
 release in the GitHub release notes, so give every new entry its own title and
 keep it above "Earlier versions".
 
+### Updated to Readest 0.12.36
+
+- **What it does:** brings in everything from the official 0.12.27 to 0.12.36
+  releases, including panel-by-panel comics, page cropping and smoother zooming
+  in PDFs, a new Appearance menu, statistics for each book, merging EPUBs, and
+  sync with Dropbox. This fork's own features are kept. The Font Size slider,
+  now also in the Appearance menu, still runs from 12 to 48.
+- **Why:** to keep up with the official app.
+- **Not included:** the downloadable NeuTTS offline voices, whose license is not
+  an open source one.
+- **Before you update:** back up your library. The app's database is upgraded,
+  and an older version may not be able to open it afterwards.
+
 ### Release notes say what changed and why
 
 - **What it does:** each GitHub release now lists the changes in that version

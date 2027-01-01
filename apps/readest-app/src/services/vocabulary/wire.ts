@@ -14,6 +14,7 @@ export interface VocabularyRow {
   word: string;
   state: VocabularyState;
   hint: string | null;
+  word_group?: VocabularyEntry['group'] | null;
   occurrences: VocabularyOccurrence[];
   created_at: number;
   modified_at: number;
@@ -31,6 +32,7 @@ export const entryToRow = (e: VocabularyEntry): VocabularyRow => ({
   word: e.word,
   state: e.state,
   hint: e.hint ?? null,
+  word_group: e.group ?? null,
   occurrences: e.occurrences,
   created_at: e.createdAt,
   modified_at: e.modifiedAt,
@@ -44,11 +46,25 @@ export const rowToEntry = (r: VocabularyRow): VocabularyEntry => ({
   word: r.word,
   state: r.state,
   ...(r.hint ? { hint: r.hint } : {}),
+  ...(r.word_group ? { group: r.word_group } : {}),
   occurrences: r.occurrences ?? [],
   createdAt: Number(r.created_at),
   modifiedAt: Number(r.modified_at),
   deletedAt: r.deleted_at == null ? null : Number(r.deleted_at),
 });
+
+/**
+ * The row with U+0000 removed from every string. Postgres can't store it in
+ * text or jsonb, and one in any row fails the whole upsert.
+ */
+export const stripNul = <T>(value: T): T => {
+  if (typeof value === 'string') return value.replace(/\u0000/g, '') as T;
+  if (Array.isArray(value)) return value.map(stripNul) as T;
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, stripNul(v)])) as T;
+  }
+  return value;
+};
 
 const isString = (v: unknown): v is string => typeof v === 'string';
 const isNumber = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
@@ -62,11 +78,14 @@ export const validateRow = (value: unknown): string | null => {
   }
   if (!r['word_key'] || r['id'] !== entryId(r['lang'], r['word_key'])) return 'id mismatch';
   // postgrest-js quotes `.in()` values but doesn't escape a double quote.
-  if (r['id'].includes('"')) return 'bad id';
+  // Postgres can't store a NUL, and dropping one from the key would change the id.
+  if (r['id'].includes('"') || r['id'].includes('\u0000')) return 'bad id';
   if (!STATES.includes(r['state'] as VocabularyState)) return 'bad state';
   if (r['hint'] != null && !isString(r['hint'])) return 'bad hint';
   if (!isNumber(r['created_at']) || !isNumber(r['modified_at'])) return 'bad timestamps';
   if (r['deleted_at'] != null && !isNumber(r['deleted_at'])) return 'bad deleted_at';
+  const group = r['word_group'] as Record<string, unknown> | null | undefined;
+  if (group != null && (!isString(group['parent']) || !isNumber(group['at']))) return 'bad group';
   const occ = r['occurrences'];
   if (!Array.isArray(occ) || occ.length > MAX_OCCURRENCES) return 'bad occurrences';
   if (!occ.every((o) => o && isString(o.sentence) && isNumber(o.at))) return 'bad occurrence';

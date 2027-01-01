@@ -24,7 +24,9 @@ WebView (the CSS viewport can round a pixel or two past it), as full physical
 resolution ARGB8888 bitmaps. The bitmaps upload directly to ES2 textures, with at
 most three resident pages. Native animation commands carry page identities,
 gesture data, and completion acknowledgements; they do not carry encoded images
-or JavaScript image buffers.
+or JavaScript image buffers. A fourth page replaces the least
+recently captured, covered or turned one, so both neighbours of the current page
+stay resident when the reader changes direction. iOS follows the same rule.
 
 The native view lives in a non-touchable PopupWindow. PixelCopy reads the
 Activity window underneath it, so preparing a neighbour does not capture the
@@ -36,6 +38,29 @@ using cancellable previews that restore the reading position without adding
 history or relocation events. Theme changes, reflow, backgrounding, and owner
 changes invalidate cached pixels; a reader-state write that changes no field
 does not.
+
+## Following a finger
+
+A dragged page's edge moves on screen exactly as far as the finger has since it
+touched down, measured at the height where it touched down, so the two keep the
+same speed. The edge is the leaf's free edge, with one exception: a single
+curled page coming back keeps its free edge off the page for most of the way,
+so the outline of its roll is what follows the finger there. Page Flip's edge
+leaves the outer side of the page going forward and comes in from the spine
+going back.
+
+A tilted fold and the camera also carry lifted paper up the page, so the point
+of the edge followed is the one that shows at that height, not the one that lay
+there. In a steep drag the whole edge can leave that height; its nearest corner
+is followed then. Perspective and the paper's bend make the pose for that a
+nonlinear function of the finger's distance, found by bisection:
+`curlFollowing` and `PageFlipModel.hold` in TypeScript,
+`NativePaperMesh.following` and `PageFlipModel` in Kotlin and Swift. Change
+them together. The curl's tilt is eased in over the first half leaf, or the far
+corner would jump well ahead of the finger. Whether a release turns the page
+still depends on the finger's distance and speed, not on the pose. On Android
+and iOS a released curl leaves at the finger's speed and gathers pace; a tapped
+one turns evenly.
 
 ## iOS
 
@@ -61,13 +86,13 @@ after WebKit's next presentation update, followed by one display refresh.
 ## Android
 
 Android tracks MotionEvents and uses Choreographer to settle a released sheet.
-EGL rendering runs on a dedicated thread. Settlement submits one pose at a time,
-then waits for the hardware layer to acquire that image before advancing. An
-EGL presentation timestamp is checked against the acquired SurfaceTexture
-timestamp from a hardware frame-commit callback. Delayed frames advance the
-animation clock by at most 1/6 of the minimum 100 ms duration, preserving
-intermediate poses under GPU load. The next pose is submitted directly from the
-acknowledgement. Finger-follow updates retain their coalesced draw path.
+EGL rendering runs on a dedicated thread. Settlement draws a pose on every
+display refresh through the same coalesced path as finger-follow updates, and
+holds its clock while an earlier pose has yet to reach the hardware layer. Delayed
+frames advance the animation clock by at most 1/6 of the minimum 100 ms
+duration, preserving intermediate poses under GPU load. Before the turn
+completes, the final pose's EGL presentation timestamp is checked against the
+acquired SurfaceTexture timestamp from a hardware frame-commit callback.
 
 The final sheet stays visible until a WebView visual-state callback and committed
 Activity frame confirm the destination. Idle preview restoration uses the same
@@ -112,7 +137,13 @@ disables a second system force-dark pass.
 `CapturedPageTurn` coordinates native capture, overlay rendering, navigation,
 and cancellation for the fallback path. `PageTurnBuffer` caches up to three
 page images and invalidates them when layout or visible content changes.
-Platforms with a native cover keep it over the outgoing page during capture.
+In the apps, a turn that uses this path has the current page captured ahead,
+while the reader is idle, so it can start at once. Without such a capture, the
+turn takes its own first.
+A native cover stays over the outgoing page during capture. It is an image view
+in the macOS web view, a click-through layered window on Windows, and an X11
+window inside the browser's on Linux. The last two copy the pixels already on
+the screen, and `Page.captureScreenshot` doesn't see them.
 
 Set `NEXT_PUBLIC_PAGE_CURL_DIAGNOSTICS=1` when building to enable page-turn timing
 diagnostics. Normal builds leave diagnostics disabled.

@@ -77,17 +77,17 @@ Re-push behavior:
   upload time).
 - **File changed** (e.g. re-converted) → the new file is uploaded with fresh
   embedded metadata and *replaces* the old entry: reading status, grouping,
-  progress and the library date carry over, the old entry is removed and its
-  cloud files are deleted. Notes and reading positions re-attach when
-  title/authors are unchanged (Readest matches book versions by metadata
-  identity).
+  reading position and the library date carry over, the old entry is removed
+  and its cloud files are deleted. Notes re-attach when title/authors are
+  unchanged (Readest matches book versions by metadata identity).
 - Books pushed by older plugin versions (or dragged into Readest manually)
   are recognized too: their entry hash doubles as the raw-file fingerprint.
 
 ## Development
 
 Pure-logic modules (`api.py`, `wire.py`, `oauth.py`) have no calibre or Qt
-dependencies and are covered by unit tests:
+dependencies and are covered by unit tests; `worker.py` is tested with
+stand-ins for both:
 
 ```sh
 make test    # python3 -m unittest discover -s tests

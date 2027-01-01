@@ -5,6 +5,7 @@ import { useEnv } from '@/context/EnvContext';
 import { useLibraryStore } from '@/store/libraryStore';
 import { useReaderStore } from '@/store/readerStore';
 import { useBookTransferActions } from '@/app/library/hooks/useBookTransferActions';
+import { ensureLibraryGroupByType } from '@/app/library/utils/libraryUtils';
 import { isTauriAppPlatform } from '@/services/environment';
 import { LibraryGroupByType } from '@/types/settings';
 import { isAudiobook } from '@/utils/audiobook';
@@ -16,7 +17,7 @@ import {
   parseWidgetEditShelfDeepLink,
   parseWidgetGroupDeepLink,
 } from '@/utils/deeplink';
-import { setPendingTTSAutoplay } from '@/utils/ttsAutoplay';
+import { consumePendingTTSAutoplay, setPendingTTSAutoplay } from '@/utils/ttsAutoplay';
 import { isMainAppWindow } from '@/utils/window';
 import { markLaunchUrl } from '@/utils/deeplinkConsume';
 import { useMakeBookAvailable } from './useMakeBookAvailable';
@@ -103,22 +104,25 @@ export function useOpenLaunchLinks() {
       }
 
       // A cloud-synced book can arrive with no file; fetch it first, as a
-      // library tap does, or the reader hangs on the spinner.
+      // library tap does, or the reader hangs on the spinner. A newer version of
+      // a BookOrbit book changes `book.hash`.
       if (!(await makeBookAvailable(book))) {
         releaseLaunchLinkGate();
         return;
       }
 
+      if (consumePendingTTSAutoplay(bookHash)) setPendingTTSAutoplay(book.hash);
+
       // A mounted reader doesn't re-init on router.push, so switch the book in
       // place (useBooksManager focuses it if open), carrying the cfi.
       if (window.location.pathname.startsWith('/reader')) {
-        eventDispatcher.dispatch('open-book-in-reader', { bookHash, cfi });
+        eventDispatcher.dispatch('open-book-in-reader', { bookHash: book.hash, cfi });
         return;
       }
 
       // No reader mounted: navigate fresh (FoliateViewer reads ?cfi= at init).
-      if (cfi) navigateToReader(router, [bookHash], `cfi=${encodeURIComponent(cfi)}`);
-      else navigateToReader(router, [bookHash]);
+      if (cfi) navigateToReader(router, [book.hash], `cfi=${encodeURIComponent(cfi)}`);
+      else navigateToReader(router, [book.hash]);
     } catch (err) {
       // A throw must still release the gate, or it stays blank forever.
       releaseLaunchLinkGate();
@@ -153,10 +157,10 @@ export function useOpenLaunchLinks() {
         id: 'launchWidgetLinkUrls',
         needsLibrary: false,
         open: () => {
-          const axes: string[] = Object.values(LibraryGroupByType);
-          if (group.groupBy !== LibraryGroupByType.None && axes.includes(group.groupBy)) {
+          const groupBy = ensureLibraryGroupByType(group.groupBy, LibraryGroupByType.None);
+          if (groupBy !== LibraryGroupByType.None) {
             router.push(
-              `/library?groupBy=${group.groupBy}&group=${encodeURIComponent(group.groupId)}`,
+              `/library?groupBy=${encodeURIComponent(groupBy)}&group=${encodeURIComponent(group.groupId)}`,
             );
           }
           // A group opens within the Library, which never unmounts to release the gate.

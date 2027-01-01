@@ -19,7 +19,8 @@ import {
 import { getTTSCacheConfig, setTTSCacheConfig } from '@/services/tts/providers/bookCacheStore';
 import { TTSUtils } from '@/services/tts/TTSUtils';
 import { loadVoiceLibrary, type VoiceLibrary } from '@/services/tts/voiceLibrary';
-import { getEnabledCustomTTSServices } from '@/store/customTTSStore';
+import { getEnabledCustomTTSServices, useCustomTTSStore } from '@/store/customTTSStore';
+import { useOnDeviceVoicesStore } from '@/store/onDeviceVoicesStore';
 import { useBookDataStore } from '@/store/bookDataStore';
 import { getVoiceLanguageName } from '@/components/tts/VoiceList';
 import {
@@ -52,6 +53,8 @@ const TTSPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterReset }
   useEffect(() => {
     returnToVoices = null;
   }, []);
+  const customServices = useCustomTTSStore((s) => s.services);
+  const hasOnDeviceVoices = useOnDeviceVoicesStore((s) => !!s.status?.installed);
   const [voiceLibrary, setVoiceLibrary] = useState<VoiceLibrary | null>(null);
   const [defaultVoiceName, setDefaultVoiceName] = useState<string | null>(null);
   const { getBookData } = useBookDataStore();
@@ -75,6 +78,7 @@ const TTSPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterReset }
   const [ttsSkipInlineAnnotations, setTtsSkipInlineAnnotations] = useState(
     viewSettings.ttsSkipInlineAnnotations ?? false,
   );
+  const ttsHideTextAhead = viewSettings.ttsHideTextAhead ?? false;
   const [ttsHighlightStyle, setTtsHighlightStyle] = useState(
     viewSettings.ttsHighlightOptions.style,
   );
@@ -103,6 +107,7 @@ const TTSPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterReset }
       >,
       ttsSkipInlineAnnotations: setTtsSkipInlineAnnotations,
     });
+    saveViewSettings(envConfig, bookKey, 'ttsHideTextAhead', false, false, false);
   };
 
   useEffect(() => {
@@ -148,7 +153,12 @@ const TTSPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterReset }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ttsSkipInlineAnnotations]);
 
+  const handleHideTextAheadChange = (next: boolean) => {
+    saveViewSettings(envConfig, bookKey, 'ttsHideTextAhead', next, false, false);
+  };
+
   // Every engine's voices, for the Voices page and to name the default here.
+  // Loaded again when a custom service was added, edited or removed (#9881).
   useEffect(() => {
     let current = true;
     loadVoiceLibrary({
@@ -159,7 +169,7 @@ const TTSPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterReset }
     return () => {
       current = false;
     };
-  }, [appService, hasPremium]);
+  }, [appService, hasPremium, customServices]);
 
   const refreshDefaultVoiceName = async () => {
     const chosen = TTSUtils.getDefaultVoice(voiceLang);
@@ -174,7 +184,7 @@ const TTSPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterReset }
   useEffect(() => {
     void refreshDefaultVoiceName();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [voiceLibrary, voiceLang]);
+  }, [voiceLibrary, voiceLang, hasOnDeviceVoices]);
 
   // Custom TTS services are premium: everyone else is routed to the plans page
   // (or sign-in) instead of the sub-page.
@@ -281,6 +291,8 @@ const TTSPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterReset }
         onStyleChange={handleTTSStyleChange}
         onColorChange={handleTTSColorChange}
         onCustomColorsChange={handleCustomTtsColorsChange}
+        hideTextAhead={ttsHideTextAhead}
+        onHideTextAheadChange={handleHideTextAheadChange}
         data-setting-id='settings.tts.ttsHighlightStyle'
       />
 

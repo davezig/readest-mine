@@ -133,6 +133,16 @@ describe('dictionary vocabulary chips', () => {
     expect(entries()[0]).toMatchObject({ state: 'none', occurrences: [] });
   });
 
+  // #8257: a name looked up in the X-Ray can be marked Learning for a hint,
+  // but the lookup alone isn't vocabulary, as with auto-save off.
+  it('shows the chips for an X-Ray name and saves it only once marked', () => {
+    sheet({ capture, xrayOnly: true });
+    expect(entries()).toHaveLength(0);
+    fireEvent.click(screen.getByRole('button', { name: 'Learning' }));
+    expect(entries()[0]).toMatchObject({ state: 'learning', occurrences: [capture.occurrence] });
+    expect(screen.getByRole('textbox', { name: 'Hint' })).toBeTruthy();
+  });
+
   it('shows chips without recording when the capture has no sentence', () => {
     sheet({ capture: { lang: 'en' } });
     expect(screen.getByRole('button', { name: 'Learning' })).toBeTruthy();
@@ -232,5 +242,109 @@ describe('dictionary hint field (#7325)', () => {
     fireEvent.change(hintField(), { target: { value: '幸运' } });
     fireEvent.keyDown(hintField(), { key: 'Enter', keyCode: 229 });
     expect(entries()[0]!.hint).toBeUndefined();
+  });
+});
+
+describe('group suggestion for a Learning word (#8089)', () => {
+  const learn = () => fireEvent.click(screen.getByRole('button', { name: 'Learning' }));
+  const suggestion = () => screen.queryByRole('button', { name: 'Group with {{word}}' });
+  const hint = () => screen.getByRole('textbox', { name: 'Hint' }) as HTMLInputElement;
+  const type = (value: string) => fireEvent.change(hint(), { target: { value } });
+  const words = () => useVocabularyStore.getState().entries;
+  const save = (word: string, saved = '') => {
+    const store = useVocabularyStore.getState();
+    const id = store.ensureEntry(word, 'en');
+    if (saved) store.setHint(id, saved);
+  };
+  const open = (word: string) => {
+    sheet({ word, capture: { lang: 'en' } });
+    expect(suggestion()).toBeNull();
+    learn();
+  };
+
+  it('offers the hint of the saved base form and takes it in one tap', () => {
+    save('run', 'move quickly');
+    open('ran');
+    expect(hint().value).toBe('');
+    expect(hint().placeholder).toBe('move quickly');
+    fireEvent.click(suggestion()!);
+    expect(words()['en:ran']!.group!.parent).toBe('en:run');
+    expect(hint().value).toBe('move quickly');
+    expect(hint().readOnly).toBe(true);
+    expect(suggestion()).toBeNull();
+  });
+
+  it('leaves the group again from the same field', () => {
+    save('run', 'move quickly');
+    open('ran');
+    fireEvent.click(suggestion()!);
+    fireEvent.click(screen.getByRole('button', { name: 'run: Ungroup' }));
+    expect(words()['en:ran']).toMatchObject({ hint: 'move quickly', group: { parent: '' } });
+    expect(hint().readOnly).toBe(false);
+    expect(suggestion()).toBeTruthy();
+  });
+
+  it('makes a base form the parent of the form saved before it', () => {
+    save('ran', 'moved quickly');
+    open('run');
+    fireEvent.click(suggestion()!);
+    expect(words()['en:ran']!.group!.parent).toBe('en:run');
+    expect(words()['en:run']).toMatchObject({ hint: 'moved quickly', group: { parent: '' } });
+    expect(hint().readOnly).toBe(false);
+    expect(screen.getByRole('button', { name: 'ran: Ungroup' })).toBeTruthy();
+  });
+
+  it('joins the group a related word is in', () => {
+    save('sprint');
+    save('ran');
+    useVocabularyStore.getState().groupWith('en:ran', 'en:sprint');
+    open('running');
+    fireEvent.click(suggestion()!);
+    expect(words()['en:running']!.group!.parent).toBe('en:sprint');
+  });
+
+  it('gives a group without a hint the one being typed', () => {
+    save('run');
+    open('ran');
+    type('move quickly');
+    fireEvent.click(suggestion()!);
+    expect(words()['en:run']!.hint).toBe('move quickly');
+  });
+
+  it('takes the first hint of a group from any of its words', () => {
+    save('run');
+    open('ran');
+    fireEvent.click(suggestion()!);
+    expect(hint().readOnly).toBe(false);
+    type('move quickly');
+    fireEvent.blur(hint());
+    expect(words()['en:run']!.hint).toBe('move quickly');
+    expect(hint().readOnly).toBe(true);
+  });
+
+  it('keeps the shared hint when a sync groups the word while a hint is being typed', () => {
+    save('run', 'move quickly');
+    open('ran');
+    type('fled');
+    act(() => useVocabularyStore.getState().groupWith('en:ran', 'en:run'));
+    expect(hint().value).toBe('move quickly');
+    fireEvent.blur(hint());
+    cleanup();
+    expect(words()['en:run']!.hint).toBe('move quickly');
+  });
+
+  it('never offers to replace a hint of its own', () => {
+    save('run', 'move quickly');
+    open('ran');
+    type('fled');
+    expect(suggestion()).toBeNull();
+    type('');
+    expect(suggestion()).toBeTruthy();
+  });
+
+  it('suggests nothing for a word that only starts alike', () => {
+    save('catalogue');
+    open('catastrophe');
+    expect(suggestion()).toBeNull();
   });
 });

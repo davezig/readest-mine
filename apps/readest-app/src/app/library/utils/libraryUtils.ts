@@ -1,11 +1,14 @@
+import { isBookOrbitSyncedBook } from '@/services/bookorbit/librarySync';
 import { Book, BooksGroup, ReadingStatus } from '@/types/book';
 import {
+  CalibreGroupByType,
   LibraryGroupByType,
   LibrarySecondarySortByType,
   LibrarySortByType,
   LibrarySortCriterion,
 } from '@/types/settings';
 import {
+  compareComicChapters,
   formatAuthors,
   formatDescription,
   formatLanguage,
@@ -15,16 +18,40 @@ import {
   getContributorNames,
   isCurrentlyReadingBook,
   isLastNameFirst,
+  seriesLabel,
 } from '@/utils/book';
-import { matchesFieldedQuery, parseFieldedQuery } from './fieldedQuery';
-import { getBookshelfField, textList } from '@/services/bookshelves/fields';
+import { matchesFieldedQuery, parseFieldedQuery, regexMatcher } from './fieldedQuery';
+import { calibreFieldKind, getBookshelfField, textList } from '@/services/bookshelves/fields';
 import { code6392to6391, normalizedLangCode } from '@/utils/lang';
 import { md5Fingerprint } from '@/utils/md5';
 import type { TranslationFunc } from '@/hooks/useTranslation';
-import { stubTranslation as _ } from '@/utils/misc';
-import { SIZE_PER_LOC, SIZE_PER_TIME_UNIT } from '@/services/constants';
+import { getUserLang, stubTranslation as _ } from '@/utils/misc';
+import { SHOW_UNREAD_STATUS_BADGE, SIZE_PER_LOC, SIZE_PER_TIME_UNIT } from '@/services/constants';
 import { isFeedBook } from '@/services/rss/feedBookUrl';
 import { isAbsOfflineCapable, isAudiobook } from '@/utils/audiobook';
+import { releaseOf } from '@/utils/series';
+import type { CalibreCustomColumn } from '@/libs/document';
+
+// Only these pick which view is shown; sort, view and search update it in place.
+const NAVIGATION_PARAMS = ['group', 'shelf', 'groupBy'];
+/** Keys for a library URL's query string. `?group=` is All on its way to a bare URL. */
+export const bookshelfStreamKeys = (search: string) => {
+  const params = new URLSearchParams(search);
+  if (!params.get('group')) params.delete('group');
+  const navigation = new URLSearchParams();
+  for (const name of NAVIGATION_PARAMS) {
+    const value = params.get(name);
+    if (value) navigation.set(name, value);
+  }
+  return { scrollKey: params.toString(), navigationKey: navigation.toString() };
+};
+
+// How far a touch may drift during a hold on a cover and still select it.
+// The browser cancels the pointer once it starts a pan, so this only takes
+// effect where the platform's touch slop is larger than the 10 px tap limit:
+// desktop Chromium starts a pan past 15 px, while Android starts one at about
+// 8 px (its 8dp touch slop), so Android phones keep today's behavior.
+export const LIBRARY_TOUCH_LONG_PRESS_MOVE_THRESHOLD = 16;
 
 /** Valid sort types for the library */
 const VALID_SORT_TYPES: LibrarySortByType[] = Object.values(LibrarySortByType);
@@ -121,6 +148,9 @@ export const resolveEffectiveSecondarySort = (
   return 'none';
 };
 
+export const isCalibreGroupBy = (groupBy: string): groupBy is CalibreGroupByType =>
+  groupBy.startsWith('calibre:') && groupBy.length > 'calibre:'.length;
+
 /**
  * Safely cast a query parameter to LibraryGroupByType with fallback.
  * Returns the value if valid, otherwise returns the fallback.
@@ -129,7 +159,10 @@ export const ensureLibraryGroupByType = (
   value: string | null | undefined,
   fallback: LibraryGroupByType,
 ): LibraryGroupByType => {
-  if (value && VALID_GROUP_BY_TYPES.includes(value as LibraryGroupByType)) {
+  if (
+    value &&
+    (VALID_GROUP_BY_TYPES.includes(value as LibraryGroupByType) || isCalibreGroupBy(value))
+  ) {
     return value as LibraryGroupByType;
   }
   return fallback;
@@ -259,13 +292,14 @@ export const selectAbsOfflineBooks = (
  * copy to download again.
  */
 export const canRemoveFromDeviceOnly = (book: Book): boolean =>
-  (!!book.downloadedAt && !!book.uploadedAt) || !!book.absDownloadedAt;
+  (!!book.downloadedAt && (!!book.uploadedAt || isBookOrbitSyncedBook(book))) ||
+  !!book.absDownloadedAt;
 
 // Calibre custom column names and values, flattened for searching (#4811).
 const getCalibreColumnsText = (item: Book) =>
-  (item.metadata?.calibreColumns ?? [])
-    .map(({ name, value }) => `${name} ${Array.isArray(value) ? value.join(' ') : value}`)
-    .join(' ');
+  item.metadata?.calibreColumns
+    ?.map(({ name, value }) => `${name} ${Array.isArray(value) ? value.join(' ') : value}`)
+    .join(' ') ?? '';
 
 const normalizeValues = (values: string[]): string[] => [
   ...new Set(values.map((value) => value.trim()).filter(Boolean)),
@@ -277,16 +311,52 @@ export const getBookSubjects = (book: Book): string[] => {
 
 export const getBookTags = (book: Book): string[] => normalizeValues(book.tags ?? []);
 
+// Short text values name groups; long comments, numbers, dates and yes/no don't.
+const isGroupableCalibreColumn = ({ datatype, value }: CalibreCustomColumn) =>
+  datatype !== 'comments' && ['text', 'collection'].includes(calibreFieldKind(datatype, value));
+
+const getCalibreGroupValues = (book: Book, groupBy: CalibreGroupByType): string[] => {
+  const label = groupBy.slice('calibre:'.length);
+  const column = book.metadata?.calibreColumns?.find((c) => c.label === label);
+  return column && isGroupableCalibreColumn(column) ? normalizeValues(textList(column.value)) : [];
+};
+
+/** The library's Calibre columns that books can be grouped by, sorted by name (#8706). */
+export const getCalibreGroupColumns = (
+  books: Book[],
+): { value: CalibreGroupByType; label: string }[] => {
+  const columns = new Map<CalibreGroupByType, string>();
+  for (const book of books) {
+    if (book.deletedAt) continue;
+    for (const column of book.metadata?.calibreColumns ?? [])
+      if (isGroupableCalibreColumn(column)) columns.set(`calibre:${column.label}`, column.name);
+  }
+  return [...columns]
+    .map(([value, label]) => ({ value, label }))
+    .sort((a, b) => a.label.localeCompare(b.label));
+};
+
 export const getLibraryTags = (books: Book[]): string[] =>
   normalizeValues(books.filter((book) => !book.deletedAt).flatMap(getBookTags)).sort((a, b) =>
     a.localeCompare(b),
   );
 
-export type TagSelectionState = 'all' | 'some' | 'none';
+type TagSelectionState = 'all' | 'some' | 'none';
 
-export const getTagSelectionState = (books: Book[], tag: string): TagSelectionState => {
-  const count = books.filter((book) => getBookTags(book).includes(tag)).length;
-  return count === 0 ? 'none' : count === books.length ? 'all' : 'some';
+export const getTagSelectionStates = (
+  books: Book[],
+  tags: string[],
+): Record<string, TagSelectionState> => {
+  const counts = new Map<string, number>();
+  for (const book of books) {
+    for (const tag of getBookTags(book)) counts.set(tag, (counts.get(tag) ?? 0) + 1);
+  }
+  return Object.fromEntries(
+    tags.map((tag) => {
+      const count = counts.get(tag);
+      return [tag, !count ? 'none' : count === books.length ? 'all' : 'some'];
+    }),
+  );
 };
 
 // Applied to the selected books only, never to the rest of the library.
@@ -315,7 +385,9 @@ export const applyBookTagEdits = (
   });
 
 const getBookValuesText = (book: Book): string =>
-  [...getBookTags(book), ...getBookSubjects(book)].join(' ');
+  book.tags?.length || book.metadata?.subject
+    ? [...getBookTags(book), ...getBookSubjects(book)].join(' ')
+    : '';
 
 const present = (...values: (string | undefined | null)[]): string[] =>
   values.filter((value): value is string => !!value);
@@ -405,45 +477,22 @@ const getBookFieldValues = (book: Book, field: string | null): string[] => {
  * plain search below.
  */
 export const createBookFilter = (queryTerm: string | null) => {
-  const fielded = queryTerm ? parseFieldedQuery(queryTerm) : null;
-  if (!fielded) return createPlainBookFilter(queryTerm);
-  return (item: Book): boolean =>
-    !item.deletedAt && matchesFieldedQuery(fielded, (field) => getBookFieldValues(item, field));
-};
-
-const createPlainBookFilter = (queryTerm: string | null) => (item: Book) => {
-  if (!queryTerm) return true;
-  if (item.deletedAt) return false;
-  let searchTerm: RegExp;
-  try {
-    searchTerm = new RegExp(queryTerm, 'i');
-  } catch {
-    const lowerQuery = queryTerm.toLowerCase();
-    const title = formatTitle(item.title).toLowerCase();
-    const authors = formatAuthors(item.author).toLowerCase();
-
-    return (
-      title.includes(lowerQuery) ||
-      authors.includes(lowerQuery) ||
-      item.format.toLowerCase().includes(lowerQuery) ||
-      (item.groupName && item.groupName.toLowerCase().includes(lowerQuery)) ||
-      (item.metadata?.description &&
-        item.metadata.description.toLowerCase().includes(lowerQuery)) ||
-      getBookValuesText(item).toLowerCase().includes(lowerQuery) ||
-      getCalibreColumnsText(item).toLowerCase().includes(lowerQuery)
-    );
+  if (!queryTerm) return () => true;
+  const fielded = parseFieldedQuery(queryTerm);
+  if (fielded) {
+    return (item: Book) =>
+      !item.deletedAt && matchesFieldedQuery(fielded, (field) => getBookFieldValues(item, field));
   }
-  const title = formatTitle(item.title);
-  const authors = formatAuthors(item.author);
-  return (
-    searchTerm.test(title) ||
-    searchTerm.test(authors) ||
-    searchTerm.test(item.format) ||
-    (item.groupName && searchTerm.test(item.groupName)) ||
-    (item.metadata?.description && searchTerm.test(item.metadata?.description)) ||
-    searchTerm.test(getBookValuesText(item)) ||
-    searchTerm.test(getCalibreColumnsText(item))
-  );
+  const matches = regexMatcher(queryTerm);
+  return (item: Book) =>
+    !item.deletedAt &&
+    (matches(formatTitle(item.title)) ||
+      matches(formatAuthors(item.author)) ||
+      matches(item.format) ||
+      (item.groupName && matches(item.groupName)) ||
+      (item.metadata?.description && matches(item.metadata.description)) ||
+      matches(getBookValuesText(item)) ||
+      matches(getCalibreColumnsText(item)));
 };
 
 /**
@@ -464,6 +513,19 @@ export const getProgressPercentage = (book: Book): number | null => {
   if (book.progress[1] === 1) return 100;
   const percentage = Math.round((book.progress[0] / book.progress[1]) * 100);
   return Math.max(0, Math.min(100, percentage));
+};
+
+/**
+ * Whether ReadingProgress shows anything for a book: a page count, the
+ * Finished or On hold badge, the Unread badge when it is on, or a progress
+ * percentage. Follows the same branches as ReadingProgress.
+ */
+export const showsReadingProgress = (book: Book, pageCount?: number): boolean => {
+  if (pageCount) return true;
+  if (book.readingStatus === 'finished' || book.readingStatus === 'abandoned') return true;
+  if (book.readingStatus === 'unread') return SHOW_UNREAD_STATUS_BADGE;
+  const percentage = getProgressPercentage(book);
+  return percentage !== null && !Number.isNaN(percentage);
 };
 
 export const getTimeRemainingMinutes = (
@@ -557,18 +619,22 @@ export const withTimeRemainingLast =
     return compare(a, b);
   };
 
-// localeCompare with an options object builds a new collator on every call, which
-// is ~20x slower in V8, so title sorts reuse one numeric collator per locale.
+// localeCompare builds a new collator on every call when it gets an options object
+// (~20x slower in V8) or, in WebKit, a locale, so sorts reuse one per locale.
+const textCollators = new Map<string, Intl.Collator>();
 const numericCollators = new Map<string, Intl.Collator>();
-const compareTitles = (a: string, b: string, uiLanguage: string): number => {
+const compareText = (a: string, b: string, uiLanguage: string, numeric = false): number => {
   const locale = uiLanguage || navigator.language;
-  let collator = numericCollators.get(locale);
+  const collators = numeric ? numericCollators : textCollators;
+  let collator = collators.get(locale);
   if (!collator) {
-    collator = new Intl.Collator(locale, { numeric: true });
-    numericCollators.set(locale, collator);
+    collator = new Intl.Collator(locale, numeric ? { numeric } : undefined);
+    collators.set(locale, collator);
   }
   return collator.compare(a, b);
 };
+const compareTitles = (a: string, b: string, uiLanguage: string): number =>
+  compareText(a, b, uiLanguage, true);
 
 const stripLeadingArticle = (title: string): string =>
   title.replace(/^\s*(?:a|an|the)\s+(?=\S)/i, '');
@@ -591,17 +657,14 @@ const compareBookByKey = (
       const bTitle = getTitleSortValue(b);
       return compareTitles(aTitle, bTitle, uiLanguage);
     }
-    case LibrarySortByType.Author: {
-      const aAuthors = formatAuthors(a.author, a?.primaryLanguage || 'en', true);
-      const bAuthors = formatAuthors(b.author, b?.primaryLanguage || 'en', true);
-      return aAuthors.localeCompare(bAuthors, uiLanguage || navigator.language);
-    }
+    case LibrarySortByType.Author:
+      return compareText(getAuthorSortValue(a), getAuthorSortValue(b), uiLanguage);
     case LibrarySortByType.Updated:
       return new Date(a.updatedAt).getTime() - new Date(b.updatedAt).getTime();
     case LibrarySortByType.Created:
       return new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime();
     case LibrarySortByType.Format:
-      return a.format.localeCompare(b.format, uiLanguage || navigator.language);
+      return compareText(a.format, b.format, uiLanguage);
     case LibrarySortByType.Progress:
       return getBookReadRatio(a) - getBookReadRatio(b);
     case LibrarySortByType.Pages:
@@ -612,8 +675,11 @@ const compareBookByKey = (
       // series (all #1s, then all #2s) when this key is used as a secondary sort.
       const aSeries = a.metadata?.series || '';
       const bSeries = b.metadata?.series || '';
-      const bySeries = aSeries.localeCompare(bSeries, uiLanguage || navigator.language);
+      const bySeries = compareText(aSeries, bSeries, uiLanguage);
       if (bySeries !== 0) return bySeries;
+      if (aSeries && (a.format === 'CBZ' || b.format === 'CBZ')) {
+        return compareComicChapters(a, b, 0);
+      }
       return (a.metadata?.seriesIndex || 0) - (b.metadata?.seriesIndex || 0);
     }
     case LibrarySortByType.Published: {
@@ -626,7 +692,7 @@ const compareBookByKey = (
 
       // If dates are invalid (NaN), fall back to string comparison
       if (isNaN(aDate) && isNaN(bDate)) {
-        return aPublished.localeCompare(bPublished, uiLanguage || navigator.language);
+        return compareText(aPublished, bPublished, uiLanguage);
       }
       if (isNaN(aDate)) return 1;
       if (isNaN(bDate)) return -1;
@@ -766,15 +832,20 @@ export const getBreadcrumbs = (currentPath: string) => {
  * Parse a combined author string into individual author names.
  * Handles common separators like ", ", " & ", " and ", but keeps a name
  * written last name first ("Hale, Tessa") whole in a book of that language.
+ * `onePerson` says each part names one person (see isLastNameFirst).
  */
-export const parseAuthors = (authorString: string, bookLang?: string | string[]): string[] => {
+export const parseAuthors = (
+  authorString: string,
+  bookLang?: string | string[],
+  onePerson = false,
+): string[] => {
   if (!authorString || !authorString.trim()) {
     return [];
   }
 
   const authors = authorString
     .split(/\s*(?:&|\band\b)\s*/i)
-    .flatMap((part) => (isLastNameFirst(part, bookLang) ? [part] : part.split(',')))
+    .flatMap((part) => (isLastNameFirst(part, bookLang, onePerson) ? [part] : part.split(',')))
     .map((author) => author.trim())
     .filter((author) => author.length > 0);
 
@@ -786,19 +857,48 @@ export const parseAuthors = (authorString: string, bookLang?: string | string[])
  * language ("A und B", "A y B"), and parsing that join can't tell a
  * conjunction from a name ("José Ortega y Gasset"), so read the creators
  * while the stored author is still their join, not a user's edit.
+ *
+ * Each of several creators, an EPUB's dc:creator (or the OPDS author that
+ * replaced it) and a MOBI creator record names one person, so its comma is
+ * part of the name ("Le Guin, Ursula Kroeber", #8237). A PDF's Author, a
+ * comic's Writer or an Audiobookshelf author is free text that may list several.
  */
-const getBookAuthors = (book: Book): string[] => {
+export const getBookAuthors = (book: Book): string[] => {
   const creators = book.metadata?.author;
-  if (
-    Array.isArray(creators) &&
-    creators.length > 1 &&
-    formatAuthors(creators, book.primaryLanguage) === book.author
-  ) {
-    return getContributorNames(creators).flatMap((name) =>
-      parseAuthors(name, book.primaryLanguage),
-    );
+  if (!creators || formatAuthors(creators, book.primaryLanguage) !== book.author) {
+    return parseAuthors(book.author, book.primaryLanguage);
   }
-  return parseAuthors(book.author, book.primaryLanguage);
+  const onePerson =
+    (Array.isArray(creators) && creators.length > 1) ||
+    ['EPUB', 'MOBI', 'AZW', 'AZW3'].includes(book.format);
+  return getContributorNames(creators).flatMap((name) =>
+    parseAuthors(name, book.primaryLanguage, onePerson),
+  );
+};
+
+// A sort compares each book many times, and a book can be edited in place.
+const authorSortValues = new WeakMap<Book, { inputs: unknown[]; uiLang: string; value: string }>();
+
+/** A book sorts under its first author, last name first: "Pratchett, Terry" (#8585). */
+const getAuthorSortValue = (book: Book): string => {
+  const { author, metadata, primaryLanguage, format } = book;
+  const inputs = [author, metadata?.author, primaryLanguage, format];
+  const cached = authorSortValues.get(book);
+  if (
+    cached?.inputs.every((input, i) => input === inputs[i]) &&
+    (!cached.uiLang || cached.uiLang === getUserLang())
+  ) {
+    return cached.value;
+  }
+  const first = getBookAuthors(book)[0] ?? '';
+  const lang = book.primaryLanguage || 'en';
+  const value = isLastNameFirst(first, lang, true) ? first : formatAuthors(first, lang, true);
+  // The UI language picks a creator's name when it has one per script.
+  const translated = [metadata?.author]
+    .flat()
+    .some((creator) => typeof creator === 'object' && typeof creator?.name === 'object');
+  authorSortValues.set(book, { inputs, uiLang: translated ? getUserLang() : '', value });
+  return value;
 };
 
 /**
@@ -851,6 +951,10 @@ export const createBookGroups = (
           : [book.readingStatus ?? ('unread' satisfies ReadingStatus)],
       (status) => READING_STATUS_LABELS[status as ReadingStatus] ?? status,
     );
+  }
+
+  if (isCalibreGroupBy(groupBy)) {
+    return createValueGroups(activeBooks, groupBy, (book) => getCalibreGroupValues(book, groupBy));
   }
 
   // 'group' mode is handled separately by generateBookshelfItems
@@ -939,7 +1043,7 @@ const createAuthorGroups = (books: Book[]): (Book | BooksGroup)[] => {
 
 const createValueGroups = (
   books: Book[],
-  namespace: 'tag' | 'subject' | 'status',
+  namespace: 'tag' | 'subject' | 'status' | CalibreGroupByType,
   getValues: (book: Book) => string[],
   /**
    * Maps an internal value to a translation *key*. Supply this only for
@@ -1035,6 +1139,8 @@ export const createWithinGroupSorter = (
 
   return (a: Book, b: Book): number => {
     if (groupBy === LibraryGroupByType.Series) {
+      if (a.format === 'CBZ' || b.format === 'CBZ')
+        return compareComicChapters(a, b) || fallbackCompare(a, b);
       const aIndex = a.metadata?.seriesIndex;
       const bIndex = b.metadata?.seriesIndex;
 
@@ -1078,7 +1184,7 @@ export const getBookSortValue = (book: Book, sortBy: LibrarySortByType): number 
       return getTitleSortValue(book);
 
     case LibrarySortByType.Author:
-      return formatAuthors(book.author, book?.primaryLanguage || 'en', true);
+      return getAuthorSortValue(book);
 
     case LibrarySortByType.Updated:
       return book.updatedAt;
@@ -1142,12 +1248,13 @@ export const getGroupSortValue = (
     case LibrarySortByType.Author: {
       if (groupBy === LibraryGroupByType.Author) {
         // Author group: format the group name (single author) with last-name-first
-        return formatAuthors(group.name, 'en', true);
+        return isLastNameFirst(group.name, 'en', true)
+          ? group.name
+          : formatAuthors(group.name, 'en', true);
       }
       if (groupBy === LibraryGroupByType.Series) {
         // Series group: use the first book's author for sorting
-        const firstBook = books[0]!;
-        return formatAuthors(firstBook.author, firstBook.primaryLanguage || 'en', true);
+        return getAuthorSortValue(books[0]!);
       }
       // Custom/other groups: fall back to group name
       return name;
@@ -1204,7 +1311,7 @@ export const compareSortValues = (
   if (typeof aValue === 'string' && typeof bValue === 'string') {
     return sortBy === LibrarySortByType.Title
       ? compareTitles(aValue, bValue, uiLanguage)
-      : aValue.localeCompare(bValue, uiLanguage || navigator.language);
+      : compareText(aValue, bValue, uiLanguage);
   }
 
   // Numeric comparison for date-based sorts
@@ -1216,17 +1323,59 @@ export const compareSortValues = (
   return 0;
 };
 
-/**
- * Create a sorter for groups themselves based on sort criteria.
- */
-export const createGroupSorter =
-  (sortBy: LibrarySortByType, uiLanguage: string, groupBy?: LibraryGroupByType) =>
-  (a: BooksGroup, b: BooksGroup): number => {
-    const aValue = getGroupSortValue(a, sortBy, groupBy);
-    const bValue = getGroupSortValue(b, sortBy, groupBy);
-
-    return compareSortValues(aValue, bValue, uiLanguage, sortBy);
+/** Compare groups with each other and with books outside a group. */
+export const createGroupSorter = (
+  sortBy: LibrarySortByType,
+  uiLanguage: string,
+  groupBy?: LibraryGroupByType,
+  ascending = true,
+  pageDurations?: Readonly<Record<string, number>>,
+  order?: LibrarySortCriterion[],
+) => {
+  // A group may be compared many times. Its books can change between sorts.
+  const values = new Map<BooksGroup, Partial<Record<LibrarySortByType, string | number>>>();
+  const timeLeft = (book: Book) =>
+    getDisplayedTimeRemaining(book, pageDurations?.[book.hash]) ?? Infinity;
+  const value = (item: Book | BooksGroup, by: LibrarySortByType) => {
+    if (!('books' in item)) {
+      if (order?.length && by === LibrarySortByType.TimeRemaining) return timeLeft(item);
+      if (order?.length && by === LibrarySortByType.Series) return item.metadata?.series || '';
+      return getBookSortValue(item, by);
+    }
+    let cached = values.get(item);
+    if (!cached) {
+      cached = {};
+      values.set(item, cached);
+    }
+    return (cached[by] ??=
+      order?.length && by === LibrarySortByType.TimeRemaining
+        ? Math.min(...item.books.map(timeLeft))
+        : getGroupSortValue(item, by, groupBy));
   };
+
+  return (a: Book | BooksGroup, b: Book | BooksGroup): number => {
+    if (!order?.length) {
+      const cmp = compareSortValues(value(a, sortBy), value(b, sortBy), uiLanguage, sortBy);
+      return ascending ? cmp : -cmp;
+    }
+    for (const criterion of order) {
+      const aValue = value(a, criterion.by);
+      const bValue = value(b, criterion.by);
+      let cmp = compareSortValues(aValue, bValue, uiLanguage, criterion.by);
+      // Place the group before its own series. A title tiebreaker here can make the order cyclic.
+      if (cmp === 0 && criterion.by === LibrarySortByType.Series) {
+        cmp = Number('books' in b) - Number('books' in a);
+      }
+      if (cmp === 0 || Number.isNaN(cmp)) continue;
+      // Books without a displayed time stay last in both directions.
+      const missingTime =
+        criterion.by === LibrarySortByType.TimeRemaining &&
+        Number.isFinite(aValue) !== Number.isFinite(bValue);
+      return missingTime || criterion.ascending ? cmp : -cmp;
+    }
+    return 0;
+  };
+};
 
 export type BookContextMenuItemId =
   | 'select'
@@ -1257,6 +1406,16 @@ export const withReadingStatus = (book: Book, status: ReadingStatus | undefined)
   return { ...book, readingStatus: status, readingStatusUpdatedAt: now, updatedAt: now };
 };
 
+/**
+ * The books of a series from its first number up to `book`, when one before
+ * `book` isn't finished yet.
+ */
+export const unfinishedSeriesUpTo = (book: Book, library: Book[]): Book[] => {
+  const numbered = releaseOf(book, library).filter((other) => seriesLabel(other) !== undefined);
+  const books = numbered.slice(0, numbered.indexOf(book) + 1);
+  return books.slice(0, -1).some((other) => other.readingStatus !== 'finished') ? books : [];
+};
+
 type ReadingStatusFields = Pick<Book, 'readingStatus' | 'readingStatusUpdatedAt'>;
 
 /**
@@ -1280,7 +1439,7 @@ export const pickFresherReadingStatus = (
 type CoverFields = Pick<Book, 'coverHash' | 'coverUpdatedAt'>;
 type CoverSyncFields = Pick<
   Book,
-  'coverHash' | 'coverUpdatedAt' | 'coverDownloadedAt' | 'deletedAt' | 'uploadedAt'
+  'coverHash' | 'coverUpdatedAt' | 'coverDownloadedAt' | 'deletedAt' | 'uploadedAt' | 'url'
 >;
 
 const coverMs = (t?: number | null) => t ?? 0;
@@ -1300,7 +1459,12 @@ const coverMs = (t?: number | null) => t ?? 0;
  *    copy before its own push lands.
  */
 export const needsCoverRefresh = (local: CoverSyncFields, synced: CoverSyncFields): boolean => {
-  if (synced.deletedAt || !synced.uploadedAt) return false;
+  if (synced.deletedAt) return false;
+  if (!synced.uploadedAt) {
+    // A feed can have a custom cover in storage without a book file (#9096).
+    if (!isFeedBook(synced) || !synced.coverHash) return false;
+    if (coverMs(local.coverUpdatedAt) > coverMs(synced.coverUpdatedAt)) return false;
+  }
   if (!local.coverDownloadedAt) return true; // first download
   if (!synced.coverHash) return false; // nothing to compare (legacy book)
   if (coverMs(synced.coverUpdatedAt) <= coverMs(local.coverUpdatedAt)) return false;
@@ -1375,10 +1539,19 @@ export const getBookContextMenuItemIds = (
   // share dialog uploads before it can hand out a link (issue #5307).
   if (!isFeedBook(book)) {
     if (book.uploadedAt && !book.downloadedAt) ids.push('download');
-    if (!book.uploadedAt && book.downloadedAt) ids.push('upload');
+    // A BookOrbit book stays out of cloud storage: the server holds the file.
+    // So does an imported M4B, until syncing audio is decided (#8770).
+    if (
+      !book.uploadedAt &&
+      book.downloadedAt &&
+      !isBookOrbitSyncedBook(book) &&
+      !isAudiobook(book)
+    ) {
+      ids.push('upload');
+    }
     // Share is offered for any local-or-uploaded book; the dialog uploads first
     // if the book hasn't been pushed yet.
-    if (book.downloadedAt || book.uploadedAt) ids.push('share');
+    if ((book.downloadedAt || book.uploadedAt) && !isAudiobook(book)) ids.push('share');
     // LocalSend needs the file on this device; cloud-only books are excluded.
     if (opts?.localSend && (book.downloadedAt || book.filePath)) ids.push('sendNearby');
   }

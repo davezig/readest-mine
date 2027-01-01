@@ -1,3 +1,4 @@
+// @vitest-environment happy-dom
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { afterEach, describe, expect, test, vi } from 'vitest';
@@ -153,9 +154,12 @@ describe('AuthPanel: sign in with a QR code', () => {
 
     expect(screen.getByLabelText('Email address')).toBeTruthy();
     expect(screen.queryByText('BCDF-GHJK')).toBeNull();
-    const asked = fetch.mock.calls.length;
+    // The app's translations can load meanwhile, so count the sign-in requests only.
+    const asks = () => fetch.mock.calls.filter(([url]) => url.includes('/auth/device/')).length;
+    const asked = asks();
+    expect(asked).toBeGreaterThan(0);
     await new Promise((r) => setTimeout(r, 30));
-    expect(fetch.mock.calls.length).toBe(asked);
+    expect(asks()).toBe(asked);
     expect(setSession).not.toHaveBeenCalled();
   });
 });

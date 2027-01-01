@@ -3,8 +3,12 @@
 import { useMemo, useState } from 'react';
 import { MdCheck, MdClose, MdPlayArrow, MdStop } from 'react-icons/md';
 
+import { Toggle } from '@/components/primitives/toggle';
+import { SettingLabel } from '@/components/settings/primitives';
+import { useCloseOnEscape } from '@/hooks/useCloseOnEscape';
 import { useTranslation } from '@/hooks/useTranslation';
 import type { AudiobookChapter } from '@/types/book';
+import SearchInput from '@/components/SearchInput';
 
 export const formatAudiobookTimecode = (seconds: number): string => {
   const total = Math.max(0, Math.round(seconds));
@@ -20,6 +24,8 @@ interface AudiobookChapterPickerProps {
   chapters: AudiobookChapter[];
   value: string;
   previewingId: string | null;
+  realign: boolean;
+  onRealignChange: (realign: boolean) => void;
   onSelect: (chapterId: string) => void;
   onPreview: (chapter: AudiobookChapter) => void;
   onClose: () => void;
@@ -29,12 +35,15 @@ const AudiobookChapterPicker = ({
   chapters,
   value,
   previewingId,
+  realign,
+  onRealignChange,
   onSelect,
   onPreview,
   onClose,
 }: AudiobookChapterPickerProps) => {
   const _ = useTranslation();
   const [query, setQuery] = useState('');
+  useCloseOnEscape(true, onClose);
   const filtered = useMemo(() => {
     const normalized = query.trim().toLocaleLowerCase();
     if (!normalized) return chapters;
@@ -44,13 +53,12 @@ const AudiobookChapterPicker = ({
   return (
     <div className='eink-bordered border-base-300 bg-base-100 mt-3 overflow-hidden rounded-lg border'>
       <div className='border-base-200 flex items-center gap-2 border-b p-2'>
-        <input
-          type='search'
+        <SearchInput
           className='input input-sm eink-bordered min-w-0 flex-1 border-transparent'
           aria-label={_('Search audio chapters')}
           placeholder={_('Search audio chapters')}
           value={query}
-          onChange={(event) => setQuery(event.target.value)}
+          onChange={setQuery}
           autoFocus
         />
         <button
@@ -62,6 +70,19 @@ const AudiobookChapterPicker = ({
           <MdClose className='h-5 w-5' />
         </button>
       </div>
+      <label className='border-base-200 flex cursor-pointer items-center justify-between gap-3 border-b px-3 py-2'>
+        <span className='min-w-0'>
+          <SettingLabel className='block'>{_('Realign Later Chapters')}</SettingLabel>
+          <span className='text-neutral-content block text-[0.85em]'>
+            {_('Each later chapter takes the next track.')}
+          </span>
+        </span>
+        <Toggle
+          className='toggle-sm shrink-0'
+          checked={realign}
+          onChange={(event) => onRealignChange(event.target.checked)}
+        />
+      </label>
       <div
         className='divide-base-200 max-h-64 overflow-y-auto divide-y'
         role='listbox'

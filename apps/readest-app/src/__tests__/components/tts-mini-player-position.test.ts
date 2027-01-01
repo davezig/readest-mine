@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 
 import {
   TTS_MINI_PLAYER_HEIGHT,
+  getFloatingRowOffset,
   getTTSMiniPlayerBottomOffset,
   getTTSMiniPlayerClearance,
 } from '@/app/reader/utils/ttsMiniPlayerPosition';
@@ -30,6 +31,10 @@ describe('getTTSMiniPlayerBottomOffset', () => {
     expect(
       getTTSMiniPlayerBottomOffset(settings({}), { barVisible: true, usesMobileBar: false }),
     ).toBe(60);
+  });
+
+  it('rides above the Paragraph Mode bar while it shows, with an 8px gap', () => {
+    expect(getTTSMiniPlayerBottomOffset(settings({}), { paragraphBarOffset: 80 })).toBe(88);
   });
 
   it('rides above an expanded action panel with an 8px gap', () => {
@@ -68,6 +73,17 @@ describe('getTTSMiniPlayerBottomOffset', () => {
     expect(getTTSMiniPlayerBottomOffset(settings({ scrolled: true }), { barVisible: false })).toBe(
       DEFAULT_BOOK_LAYOUT.marginBottomPx,
     );
+  });
+
+  it('keeps no room for the footer a scrolled PDF hides', () => {
+    const offset = (overrides: Partial<ViewSettings>) =>
+      getTTSMiniPlayerBottomOffset(settings(overrides), { isFixedLayout: true });
+    expect(offset({ scrolled: true })).toBe(16);
+    // Shown: in a band of its own, or where the page fits the screen.
+    expect(offset({ scrolled: true, solidScrolledFooter: true })).toBe(44);
+    expect(offset({ scrolled: true, ttsPlayerStyle: 'minimal' })).toBe(44);
+    expect(offset({ scrolled: true, scrolledDirection: 'horizontal' })).toBe(44);
+    expect(offset({ scrolled: false })).toBe(44);
   });
 
   it('falls back to 16px when Show Footer is off', () => {
@@ -143,5 +159,27 @@ describe('getTTSMiniPlayerClearance', () => {
     expect(
       getTTSMiniPlayerClearance(settings({ ttsPlayerStyle: 'minimal', showFooter: false }), 0),
     ).toBe(16 + TTS_MINI_PLAYER_HEIGHT);
+  });
+});
+
+describe('getFloatingRowOffset', () => {
+  const minimal = settings({ ttsPlayerStyle: 'minimal' });
+  const footer = DEFAULT_BOOK_LAYOUT.marginBottomPx;
+
+  it('clears the footer, and the minimal player only while it shows', () => {
+    expect(getFloatingRowOffset(settings({ showFooter: false }), {})).toBe(56);
+    expect(getFloatingRowOffset(minimal, {})).toBe(footer + 56);
+    expect(getFloatingRowOffset(minimal, { ttsEnabled: true })).toBe(
+      footer + TTS_MINI_PLAYER_HEIGHT + 56,
+    );
+  });
+
+  it('clears the full player only while the bottom bar raises it', () => {
+    const full = settings({ ttsPlayerStyle: 'full' });
+    expect(getFloatingRowOffset(full, { ttsEnabled: true })).toBe(footer + 56);
+    expect(getFloatingRowOffset(full, { barVisible: true })).toBe(footer + 56);
+    expect(getFloatingRowOffset(full, { ttsEnabled: true, barVisible: true })).toBe(
+      72 + TTS_MINI_PLAYER_HEIGHT + 8,
+    );
   });
 });

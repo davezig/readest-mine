@@ -14,6 +14,7 @@ import { HlcGenerator } from '@/libs/crdt';
 import {
   bookshelfSchema,
   createBookshelf,
+  createOPDSBookshelf,
   defaultBookshelves,
 } from '@/services/bookshelves/definitions';
 import { applyBookshelfDraft, readBookshelves } from '@/services/bookshelves/state';
@@ -25,6 +26,11 @@ import Bookshelf from '@/app/library/components/Bookshelf';
 import type { BookshelfDrop } from '@/app/library/components/BookshelfDragDrop';
 import { md5Fingerprint } from '@/utils/md5';
 import { eventDispatcher } from '@/utils/event';
+import { Toast } from '@/components/Toast';
+import { useOPDSShelfStore } from '@/store/opdsShelfStore';
+import { useTransferStore } from '@/store/transferStore';
+import { transferManager } from '@/services/transferManager';
+import { getShelfEntryHash } from '@/services/opds/types';
 const mocks = vi.hoisted(() => ({
   params: new URLSearchParams(),
   env: {},
@@ -138,7 +144,26 @@ vi.mock('@/app/library/components/BookshelfItem', () => ({
     );
   },
 }));
-vi.mock('@/app/library/components/SelectModeActions', () => ({ default: () => null }));
+vi.mock('@/app/library/components/SelectModeActions', () => ({
+  default: ({
+    onStatus,
+    onMerge,
+    canMerge,
+  }: {
+    onStatus: () => void;
+    onMerge?: () => void;
+    canMerge?: boolean;
+  }) => (
+    <>
+      <button onClick={onStatus}>Status</button>
+      {onMerge && (
+        <button onClick={onMerge} disabled={!canMerge}>
+          Merge
+        </button>
+      )}
+    </>
+  ),
+}));
 vi.mock('@/app/library/components/BookshelfStream', () => ({
   default: ({
     sections,
@@ -160,6 +185,7 @@ vi.mock('@/app/library/components/BookshelfStream', () => ({
           data-testid={s.definition.id}
           data-layout={s.definition.layout}
         >
+          {s.onViewAll && <button onClick={s.onViewAll}>View All</button>}
           {s.items.map((item) => (
             <div key={'hash' in item ? item.hash : item.id}>
               {renderItem(item, s.definition.layout === 'list' ? 'list' : 'grid', s.definition)}
@@ -237,6 +263,162 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.useRealTimers();
+});
+describe('a catalog list on the bookshelf (#8688)', () => {
+  const LIST = 'https://books.example/opds/new';
+  const shelf = createOPDSBookshelf('New arrivals', {
+    url: LIST,
+    title: 'New arrivals',
+    catalogId: 'cat',
+    catalogName: 'Books',
+  });
+  const show = (
+    overrides: Partial<React.ComponentProps<typeof Bookshelf>> = {},
+    login: object = {},
+    cover: object = {},
+  ) => {
+    configure([
+      ...defaultBookshelves({ ...DEFAULT_SYSTEM_SETTINGS, libraryRecentShelfEnabled: true }),
+      shelf,
+    ]);
+    const { settings } = useSettingsStore.getState();
+    useSettingsStore.setState({
+      settings: {
+        ...settings,
+        opdsCatalogs: [{ id: 'local', contentId: 'cat', name: 'Books', url: LIST, ...login }],
+      },
+    });
+    const entries = ['1', '2'].map((id) => ({
+      id: `urn:${id}`,
+      title: `Catalog ${id}`,
+      author: 'Ann Author',
+      pageUrl: `https://books.example/book/${id}`,
+      ...cover,
+    }));
+    useOPDSShelfStore.setState({ loaded: true, lists: { [shelf.id]: { checkedAt: 0, entries } } });
+    return render(<Bookshelf {...props} isSelectMode={false} {...overrides} />);
+  };
+  const opened = () =>
+    Object.fromEntries(new URL(mocks.router.push.mock.lastCall![0], LIST).searchParams);
+  beforeEach(() => mocks.router.push.mockClear());
+
+  it('opens the details of a book, and the whole list with View All', () => {
+    show();
+    const row = within(screen.getByTestId(shelf.id));
+    const tile = row.getByRole('button', { name: 'Catalog 2' });
+    fireEvent.click(tile.querySelector('.bookitem-main')!);
+    expect(opened()['entry']).toBe('urn:2');
+    mocks.router.push.mockClear();
+    fireEvent.keyDown(tile, { key: 'Enter' });
+    expect(opened()).toEqual({
+      url: 'https://books.example/book/2',
+      id: 'local',
+      from: 'bookshelf',
+      entry: 'urn:2',
+    });
+    fireEvent.click(row.getByRole('button', { name: 'View All' }));
+    expect(opened()).toEqual({ url: LIST, id: 'local', from: 'bookshelf' });
+  });
+
+  describe('the badge of a book', () => {
+    const item = {
+      entryId: 'urn:2',
+      title: 'Catalog 2',
+      acquisitionHref: '/2.epub',
+      mimeType: 'application/epub+zip',
+      baseURL: LIST,
+    };
+    const badge = () =>
+      within(screen.getByRole('button', { name: 'Catalog 2' })).getByTitle('Only in the cloud');
+    const queue = vi.spyOn(transferManager, 'queueDownload');
+    beforeEach(() => queue.mockReset().mockReturnValue('transfer'));
+    afterEach(() => useTransferStore.setState({ transfers: {} }));
+
+    it('queues the download without a Readest account, and stays on the bookshelf', () => {
+      show({}, {}, { item });
+      fireEvent.click(badge());
+      expect(queue.mock.calls.map(([book]) => book.hash)).toEqual([
+        getShelfEntryHash({ id: 'urn:2', pageUrl: 'https://books.example/book/2' }),
+      ]);
+      fireEvent.keyDown(badge(), { key: 'Enter' });
+      expect(mocks.router.push).not.toHaveBeenCalled();
+    });
+
+    it('opens the details when the catalog has no file to download right away', () => {
+      show();
+      fireEvent.click(badge());
+      expect(queue).not.toHaveBeenCalled();
+      expect(opened()['entry']).toBe('urn:2');
+    });
+
+    it('makes way for the progress of the download', () => {
+      show({}, {}, { item });
+      act(() => {
+        const { addTransfer, setTransferStatus, updateTransferProgress } =
+          useTransferStore.getState();
+        const id = addTransfer(
+          getShelfEntryHash({ id: 'urn:2', pageUrl: 'https://books.example/book/2' }),
+          'Catalog 2',
+          'download',
+        );
+        setTransferStatus(id, 'in_progress');
+        updateTransferProgress(id, 40, 4, 10, 1);
+      });
+      const tile = within(screen.getByRole('button', { name: 'Catalog 2' }));
+      expect(tile.getByRole('progressbar').textContent).toBe('40%');
+      expect(tile.queryByTitle('Only in the cloud')).toBeNull();
+    });
+  });
+
+  it('leaves its books out of selecting and of a search', () => {
+    show({ isSelectMode: true, isSelectAll: true });
+    expect(useLibraryStore.getState().getSelectedBooks().sort()).toEqual(
+      books.map((b) => b.hash).sort(),
+    );
+    expect(screen.getByRole('button', { name: 'Catalog 1' }).hasAttribute('inert')).toBe(true);
+    cleanup();
+    mocks.params = new URLSearchParams({ q: 'Catalog' });
+    show();
+    expect(screen.queryByRole('button', { name: 'Catalog 1' })).toBeNull();
+  });
+
+  it('marks the books that are still to download', () => {
+    show({ libraryBooks: [{ ...books[0]!, title: 'catalog 1' }] });
+    const badge = (name: string) =>
+      screen.getByRole('button', { name }).querySelector('[title="Only in the cloud"]');
+    expect(badge('Catalog 1')).toBeNull();
+    expect(badge('Catalog 2')).not.toBeNull();
+  });
+
+  // Standard Ebooks refuses a cover that is embedded in another site's page.
+  it('shows a downloaded copy of each cover, and lets go of it off the screen', async () => {
+    const revoke = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+    let loaded = 0;
+    mocks.appService = {
+      resolveFilePath: async () => '',
+      exists: async () => true,
+      getImageURL: async () => `blob:cover-${++loaded}`,
+    };
+    const { container, unmount } = show({}, {}, { coverUrl: 'https://books.example/1.jpg' });
+    await waitFor(() =>
+      expect(Array.from(container.querySelectorAll('img'), (img) => img.src).sort()).toEqual([
+        'blob:cover-1',
+        'blob:cover-2',
+      ]),
+    );
+    expect(revoke).not.toHaveBeenCalled();
+    unmount();
+    await waitFor(() =>
+      expect(revoke.mock.calls.flat().sort()).toEqual(['blob:cover-1', 'blob:cover-2']),
+    );
+    mocks.appService = null;
+    revoke.mockRestore();
+  });
+
+  it('shows in a library without books', () => {
+    show({ libraryBooks: [] });
+    expect(screen.getByRole('button', { name: 'Catalog 1' })).toBeTruthy();
+  });
 });
 describe('library bookshelf integration', () => {
   it.each([
@@ -671,7 +853,11 @@ describe('library bookshelf integration', () => {
     const originalSave = useSettingsStore.getState().saveSettings;
     useLibraryStore.setState({ updateBooks: vi.fn(async () => {}) });
     useSettingsStore.setState({
-      settings: { ...DEFAULT_SYSTEM_SETTINGS, libraryGroupBy: 'group' },
+      settings: {
+        ...DEFAULT_SYSTEM_SETTINGS,
+        libraryGroupBy: 'group',
+        autoImportFolders: ['/books/Fiction'],
+      },
       saveSettings: vi.fn(async () => {}),
     });
     try {
@@ -710,6 +896,10 @@ describe('library bookshelf integration', () => {
       expect(orders?.['group:History']).toEqual(['b:1', 'b:0']);
       expect(orders?.['group:Fiction/History'] ?? []).toEqual([]);
       expect(orders?.['group:Fiction']).toEqual([`g:${md5Fingerprint('History')}`]);
+      // A new book in the watched subfolder follows the group it was moved to (#9547).
+      expect(useSettingsStore.getState().settings.autoImportFolderGroups).toEqual({
+        '/books/Fiction': { 'Fiction/History': 'History' },
+      });
     } finally {
       useLibraryStore.setState({ updateBooks: originalUpdate });
       useSettingsStore.setState({ saveSettings: originalSave });
@@ -1337,6 +1527,41 @@ describe('library bookshelf integration', () => {
       ),
     );
   });
+  it('offers Merge only while two or more books are selected and all are EPUBs', () => {
+    const library = books.map((book, index) => ({
+      ...book,
+      format: index === 2 ? ('PDF' as const) : book.format,
+      groupName: index < 2 ? 'EPUBs' : index < 4 ? 'Mixed' : undefined,
+    }));
+    configure(
+      defaultBookshelves(DEFAULT_SYSTEM_SETTINGS).map((s) => ({
+        ...s,
+        enabled: s.id === 'default',
+      })),
+    );
+    useSettingsStore.setState({
+      settings: { ...useSettingsStore.getState().settings, libraryGroupBy: 'group' },
+    });
+    useLibraryStore.getState().setLibrary(library);
+    const onMergeBooks = vi.fn();
+    render(<Bookshelf {...props} libraryBooks={library} onMergeBooks={onMergeBooks} />);
+    const tap = (name: string) => fireEvent.click(screen.getByRole('button', { name }));
+    const merge = () => screen.getByRole<HTMLButtonElement>('button', { name: 'Merge' });
+
+    tap('Book 9');
+    expect(merge().disabled).toBe(true);
+    tap('Book 8');
+    expect(merge().disabled).toBe(false);
+    tap('Mixed');
+    expect(merge().disabled).toBe(true);
+    tap('Mixed');
+    tap('EPUBs');
+    expect(merge().disabled).toBe(false);
+
+    tap('Merge');
+    // A group's books in the order the shelf has them, here the newest first.
+    expect(onMergeBooks).toHaveBeenCalledWith([library[9], library[8], library[1], library[0]]);
+  });
   it('keeps books unticked after Select all while the shelves recompute', async () => {
     const { rerender } = render(<Bookshelf {...props} isSelectAll />);
     await waitFor(() => expect(useLibraryStore.getState().selectedBooks.size).toBe(20));
@@ -1477,5 +1702,157 @@ describe('library bookshelf integration', () => {
     render(<Bookshelf {...props} isSelectAll />);
     await waitFor(() => expect(useLibraryStore.getState().selectedBooks.size).toBe(20));
     expect(screen.getByRole('button', { name: 'Import Books' })).toBeTruthy();
+  });
+});
+
+describe('marking a series as finished up to the selected book', () => {
+  const inSeries = (seriesIndex: number | undefined, changes: Partial<Book> = {}): Book => ({
+    hash: `s${seriesIndex}`,
+    title: `Part ${seriesIndex}`,
+    author: 'Writer',
+    format: 'EPUB',
+    createdAt: 1,
+    updatedAt: 1,
+    ...changes,
+    metadata: {
+      title: '',
+      author: '',
+      language: 'en',
+      series: 'Harbour Stories',
+      seriesIndex,
+      ...changes.metadata,
+    },
+  });
+  const finished = { readingStatus: 'finished', readingStatusUpdatedAt: 5, updatedAt: 5 } as const;
+  const parts = [
+    inSeries(1),
+    inSeries(2, { progress: [5, 10] }),
+    inSeries(3, { readingStatus: 'abandoned', readingStatusUpdatedAt: 5 }),
+    inSeries(4, finished),
+    inSeries(5),
+    inSeries(6),
+  ];
+  const statuses = () =>
+    parts.map(({ hash }) => useLibraryStore.getState().getBookByHash(hash)?.readingStatus);
+  const before = parts.map((part) => part.readingStatus);
+  const pill = /^Mark #/;
+  const translate = mocks.translate;
+  const setSelectMode = vi.fn();
+  const LiveLibrary = () => (
+    <>
+      <Bookshelf
+        {...props}
+        libraryBooks={useLibraryStore((s) => s.library)}
+        handleSetSelectMode={setSelectMode}
+      />
+      <Toast />
+    </>
+  );
+  const openStatus = (library: Book[], ...titles: string[]) => {
+    useLibraryStore.getState().setLibrary(library);
+    render(<LiveLibrary />);
+    for (const title of titles) {
+      fireEvent.click(within(screen.getByTestId('default')).getByRole('button', { name: title }));
+    }
+    fireEvent.click(screen.getByRole('button', { name: 'Status' }));
+    expect(screen.getByRole('button', { name: 'Mark as Finished' })).toBeTruthy();
+  };
+
+  beforeEach(() => {
+    setSelectMode.mockClear();
+    mocks.translate = (s: string, options: Record<string, unknown> = {}) =>
+      s.replace(/{{(\w+)}}/g, (_match, name) => String(options[name]));
+  });
+  afterEach(() => {
+    mocks.translate = translate;
+  });
+
+  it('finishes every book up to it, and undoes them to what they were', async () => {
+    openStatus(parts, 'Part 5');
+    fireEvent.click(screen.getByRole('button', { name: 'Mark #1–#5 as Finished' }));
+
+    // The finished one is not touched, so it is not counted either.
+    await screen.findByText('4 books marked as finished');
+    expect(statuses()).toEqual([
+      'finished',
+      'finished',
+      'finished',
+      'finished',
+      'finished',
+      undefined,
+    ]);
+    const marked = useLibraryStore.getState().library;
+    expect(marked[3]).toBe(parts[3]);
+    expect(mocks.saveLibrary).toHaveBeenLastCalledWith(marked);
+    expect(screen.queryByRole('button', { name: 'Mark as Finished' })).toBeNull();
+    expect(setSelectMode).toHaveBeenLastCalledWith(false);
+
+    vi.useFakeTimers({ now: Date.now() + 1000, toFake: ['Date'] });
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Undo' })));
+    expect(statuses()).toEqual(before);
+    const undone = useLibraryStore.getState().library;
+    expect(undone[1]!.progress).toEqual([5, 10]);
+    expect(undone[3]).toBe(parts[3]);
+    expect(mocks.saveLibrary).toHaveBeenLastCalledWith(undone);
+    for (const index of [0, 1, 2, 4]) {
+      // Newer than the mark, or the mark would win on another device.
+      expect(undone[index]!.readingStatusUpdatedAt).toBeGreaterThan(
+        marked[index]!.readingStatusUpdatedAt!,
+      );
+      expect(undone[index]!.updatedAt).toBe(undone[index]!.readingStatusUpdatedAt);
+    }
+  });
+
+  it('does not undo a status that changed again, or lose pages read meanwhile', async () => {
+    openStatus(parts, 'Part 3');
+    fireEvent.click(screen.getByRole('button', { name: 'Mark #1–#3 as Finished' }));
+    await screen.findByText('3 books marked as finished');
+    const { updateBookProgress, getBookByHash } = useLibraryStore.getState();
+    vi.useFakeTimers({ now: Date.now() + 1000, toFake: ['Date'] });
+    act(() => {
+      updateBookProgress('s1', [1, 10], 'reading');
+      updateBookProgress('s2', [7, 10], 'finished');
+    });
+    const changed = getBookByHash('s1');
+
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Undo' })));
+    expect(getBookByHash('s1')).toBe(changed);
+    expect(getBookByHash('s2')).toMatchObject({ readingStatus: undefined, progress: [7, 10] });
+    expect(getBookByHash('s3')!.readingStatus).toBe('abandoned');
+  });
+
+  it('labels a comic with the numbers printed on it', () => {
+    const comic = (position: string) =>
+      inSeries(parseFloat(position), {
+        hash: `c${position}`,
+        title: `Chapter ${position}`,
+        format: 'CBZ',
+        metadata: {
+          title: '',
+          author: '',
+          language: 'en',
+          belongsTo: { series: { name: 'Harbour Stories', position } },
+        },
+      });
+    openStatus([comic('12a'), comic('003'), comic('12')], 'Chapter 12a');
+    expect(screen.getByRole('button', { name: pill }).textContent).toBe(
+      'Mark #003–#12a as Finished',
+    );
+  });
+
+  const alone = inSeries(7, {
+    title: 'No series',
+    metadata: { ...parts[0]!.metadata!, series: '' },
+  });
+  const unnumbered = inSeries(undefined, { title: 'No number' });
+  it.each([
+    ['two books', parts, ['Part 4', 'Part 5']],
+    ['the first book', parts, ['Part 1']],
+    ['a book after finished ones', [inSeries(1, finished), inSeries(2)], ['Part 2']],
+    ['a book without a series', [...parts, alone], ['No series']],
+    ['a book without a number', [...parts, unnumbered], ['No number']],
+  ])('leaves the sheet as it was for %s', (_name, library, titles) => {
+    openStatus(library, ...titles);
+    expect(screen.queryByRole('button', { name: pill })).toBeNull();
   });
 });

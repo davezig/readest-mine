@@ -11,6 +11,7 @@ import {
 } from '@/services/sync/file/merge';
 import type { Book, BookConfig, BookNote } from '@/types/book';
 import type { RemoteBookConfig } from '@/services/sync/file/wire';
+import type { TTSRoles } from '@/services/tts/types';
 
 const note = (id: string, updatedAt: number, deletedAt?: number): BookNote =>
   ({
@@ -132,6 +133,47 @@ describe('mergeBookConfig (LWW scalars + CRDT notes)', () => {
     const { config, notes } = mergeBookConfig(local, r);
     expect(config.progress).toEqual([9, 10]);
     expect(notes.map((n) => n.id).sort()).toEqual(['l', 'r']);
+  });
+
+  describe('a page the book only opened at here', () => {
+    const location = 'epubcfi(/6/2!/4,/2,/6)';
+    const local = (at = location): BookConfig => ({
+      updatedAt: 200,
+      location: at,
+      progress: [1, 90],
+      positionTime: { location, at: 200, isFirst: true },
+    });
+    const remote = (place?: string) =>
+      envelope({ config: { updatedAt: 100, location: place, progress: [40, 90] } });
+    const elsewhere = 'epubcfi(/6/16!/4,/2,/8)';
+
+    test('gives way to an older place of another device', () => {
+      const { config } = mergeBookConfig(local(), remote(elsewhere));
+      // Fork: the remote's clock orders its position; `updatedAt` stays this device's own.
+      expect(config).toMatchObject({
+        location: elsewhere,
+        progress: [40, 90],
+        progressUpdatedAt: 100,
+        updatedAt: 200,
+      });
+    });
+
+    test('keeps a page count entered here since', () => {
+      const viewSettings = { referencePageCount: 400 };
+      const other = { ...remote(elsewhere), referencePageCount: 350 };
+      const { config } = mergeBookConfig({ ...local(), viewSettings }, other);
+      expect(config).toMatchObject({ location: elsewhere, viewSettings });
+    });
+
+    test('stays when the other device has no place', () => {
+      expect(mergeBookConfig(local(), remote()).config).toMatchObject(local());
+    });
+
+    test('is not a page turned to since', () => {
+      // Fork: a page turn stamps the position clock.
+      const turned = { ...local('epubcfi(/6/2!/4,/8,/12)'), progressUpdatedAt: 200 };
+      expect(mergeBookConfig(turned, remote(elsewhere)).config).toMatchObject(turned);
+    });
   });
 
   test('null/undefined remote scalars are dropped (never clobber local)', () => {
@@ -365,6 +407,97 @@ describe('mergeBookConfig reference page count (issue #5716)', () => {
     const local: BookConfig = { updatedAt: 50, booknotes: [] };
     const { config } = mergeBookConfig(local, envelope({ config: { updatedAt: 100 } }));
     expect(config.viewSettings).toBeUndefined();
+  });
+});
+
+// Issue #8245: a book's own custom CSS crosses devices on its own clock,
+// stamped when the user applies it. The config's updatedAt moves with every
+// page turn, so it can't say which device changed the CSS last.
+describe('mergeBookConfig book stylesheets (issue #8245)', () => {
+  const stylesheets = {
+    userStylesheet: 'img { display: none; }',
+    userUIStylesheet: '.footer { opacity: 0; }',
+    userStylesheetsUpdatedAt: 200,
+  };
+
+  test('adopts a peer’s later CSS even when the local config is newer', () => {
+    const local = {
+      updatedAt: 500,
+      booknotes: [],
+      viewSettings: {
+        defaultFontSize: 14,
+        userStylesheet: '',
+        userUIStylesheet: '',
+        userStylesheetsUpdatedAt: 100,
+      },
+    } as unknown as BookConfig;
+    const r = envelope({ config: { updatedAt: 100 }, userStylesheets: stylesheets });
+    const { config } = mergeBookConfig(local, r);
+    expect(config.viewSettings).toMatchObject(stylesheets);
+    expect(config.viewSettings!.defaultFontSize).toBe(14);
+  });
+
+  test('keeps the local CSS when the peer’s is older or equal', () => {
+    for (const localAt of [300, 200]) {
+      const local = {
+        updatedAt: 50,
+        booknotes: [],
+        viewSettings: {
+          userStylesheet: 'p {}',
+          userUIStylesheet: '',
+          userStylesheetsUpdatedAt: localAt,
+        },
+      } as unknown as BookConfig;
+      const r = envelope({ config: { updatedAt: 100 }, userStylesheets: stylesheets });
+      expect(mergeBookConfig(local, r).config.viewSettings!.userStylesheet).toBe('p {}');
+    }
+  });
+
+  test('a peer that never stamped its CSS leaves the local CSS alone', () => {
+    const local = {
+      updatedAt: 50,
+      booknotes: [],
+      viewSettings: { userStylesheet: 'p {}', userUIStylesheet: '' },
+    } as unknown as BookConfig;
+    const { config } = mergeBookConfig(local, envelope({ config: { updatedAt: 100 } }));
+    expect(config.viewSettings!.userStylesheet).toBe('p {}');
+    expect(config.viewSettings).not.toHaveProperty('userStylesheetsUpdatedAt');
+  });
+});
+
+describe('mergeBookConfig characters of Read Aloud', () => {
+  const tom = { id: 't', name: 'Tom', aliases: [], voices: { en: 'guy' } };
+  const merged = (local: object | undefined, remote: object | undefined) =>
+    mergeBookConfig(
+      {
+        updatedAt: 500,
+        booknotes: [],
+        viewSettings: { defaultFontSize: 14, ...(local && { ttsRoles: local }) },
+      } as unknown as BookConfig,
+      envelope({ config: { updatedAt: 100 }, ...(remote && { ttsRoles: remote as TTSRoles }) }),
+    ).config.viewSettings!;
+
+  test('a device without any takes a peer’s, and keeps its own settings', () => {
+    const roles = { enabled: true, characters: [tom], updatedAt: 200 };
+    expect(merged(undefined, roles)).toEqual({ defaultFontSize: 14, ttsRoles: roles });
+    // Saved before they had a time.
+    const untimed = { enabled: true, characters: [tom] };
+    expect(merged(undefined, untimed).ttsRoles).toEqual(untimed);
+  });
+
+  test('the last change wins, removals and switching it off included', () => {
+    const roles = { enabled: true, characters: [tom], updatedAt: 200 };
+    const none = { enabled: false, characters: [], updatedAt: 300 };
+    expect(merged(roles, none).ttsRoles).toEqual(none);
+    // A device that was away doesn't bring them back.
+    expect(merged(none, roles).ttsRoles).toEqual(none);
+    expect(merged({ enabled: true, characters: [tom] }, none).ttsRoles).toEqual(none);
+  });
+
+  test('a peer that has none, or can’t say when, has no say', () => {
+    const roles = { enabled: true, characters: [tom], updatedAt: 200 };
+    expect(merged(roles, undefined).ttsRoles).toEqual(roles);
+    expect(merged(roles, { enabled: false, characters: [] }).ttsRoles).toEqual(roles);
   });
 });
 
@@ -706,6 +839,14 @@ describe('mergeBookMetadata metadataUpdatedAt clock (issue #5438)', () => {
     expect(m.updatedAt).toBe(90);
   });
 
+  test('keeps which cover was picked, whichever row is newer (#9772)', () => {
+    // A reader window saves the row it opened with, read further since the pick.
+    const stale = { hash: 'h', title: 'T', author: 'A', updatedAt: 90 } as Book;
+    const picked = { ...stale, updatedAt: 50, metadataUpdatedAt: 60, pickedCoverHash: 'custom' };
+    expect(mergeBookMetadata(stale, picked).pickedCoverHash).toBe('custom');
+    expect(mergeBookMetadata(picked, stale).pickedCoverHash).toBe('custom');
+  });
+
   test('unstamped sides keep whole-row semantics (legacy rows)', () => {
     const local = { hash: 'h', title: 'L', author: 'A', updatedAt: 9 } as Book;
     const remote = { hash: 'h', title: 'R', author: 'A', updatedAt: 1 } as Book;
@@ -772,5 +913,41 @@ describe('shouldApplyRemoteBookMetadata metadataUpdatedAt clause (issue #5438)',
       metadataUpdatedAt: 40,
     } as Book;
     expect(shouldApplyRemoteBookMetadata(local, remote)).toBe(true);
+  });
+});
+
+describe('cover identity on its own coverUpdatedAt clock (issue #8757)', () => {
+  const base = { hash: 'h', title: 'T', author: 'A', format: 'EPUB', createdAt: 1 } as Book;
+
+  test('mergeBookMetadata adopts a newer remote cover even when the local row wins', () => {
+    const local = { ...base, updatedAt: 900, coverHash: 'old', coverUpdatedAt: 100 } as Book;
+    const remote = { ...base, updatedAt: 200, coverHash: 'new', coverUpdatedAt: 500 } as Book;
+    const m = mergeBookMetadata(local, remote);
+    expect(m.coverHash).toBe('new');
+    expect(m.coverUpdatedAt).toBe(500);
+  });
+
+  test('mergeBookMetadata keeps a newer local cover even when the remote row wins', () => {
+    const local = { ...base, updatedAt: 100, coverHash: 'mine', coverUpdatedAt: 800 } as Book;
+    const remote = { ...base, updatedAt: 900, coverHash: 'theirs', coverUpdatedAt: 300 } as Book;
+    const m = mergeBookMetadata(local, remote);
+    expect(m.coverHash).toBe('mine');
+    expect(m.coverUpdatedAt).toBe(800);
+  });
+
+  test('a cover-only remote edit is a newer remote row', () => {
+    const local = { ...base, updatedAt: 900, coverUpdatedAt: 100 } as Book;
+    const remote = { ...base, updatedAt: 900, coverUpdatedAt: 500 } as Book;
+    expect(shouldApplyRemoteBookMetadata(local, remote)).toBe(true);
+    expect(shouldApplyRemoteBookMetadata(remote, local)).toBe(false);
+  });
+
+  test('resolvePublishedBook never publishes an older cover over a newer remote one', () => {
+    const local = { ...base, updatedAt: 900, coverHash: 'old', coverUpdatedAt: 100 } as Book;
+    const remote = { ...base, updatedAt: 200, coverHash: 'new', coverUpdatedAt: 500 } as Book;
+    const published = resolvePublishedBook(local, remote);
+    expect(published.coverHash).toBe('new');
+    expect(published.coverUpdatedAt).toBe(500);
+    expect(resolvePublishedBook(remote, local)).toBe(remote);
   });
 });

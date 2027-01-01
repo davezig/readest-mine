@@ -54,7 +54,7 @@ vi.mock('@/store/themeStore', () => ({
   getThemeCode: () => ({}),
 }));
 vi.mock('@/store/customFontStore', () => ({
-  useCustomFontStore: () => ({ getLoadedFonts: () => [] }),
+  useCustomFontStore: () => ({ getLoadedFonts: () => [], loadUsedFonts: async () => {} }),
 }));
 vi.mock('@/app/reader/hooks/useFoliateEvents', () => ({
   useFoliateEvents: (_view: unknown, handlers?: { onLinkClick?: (event: Event) => void }) => {
@@ -69,6 +69,7 @@ vi.mock('@/utils/style', () => ({
   getBaseFontFamily: () => 'serif',
   getBaseFontSize: () => 16,
   getStyles: () => '',
+  getTextStrokeWidth: () => '0em',
   getFootnoteStyles: () => '',
   getThemeCode: () => ({ bg: '#fff', fg: '#000' }),
 }));

@@ -7,6 +7,8 @@
  *   node scripts/fork-test-baseline.mjs            check against the list
  *   node scripts/fork-test-baseline.mjs --update   rewrite the list from this run
  *
+ * Use Node 24, as CI does: some upstream tests need APIs that Node 22 lacks.
+ *
  * Exit 0: every failure is a known one. Exit 1: a test failed that is not on
  * the list (a real regression), or the run produced no result. Known tests
  * that now pass are reported so the list can shrink, but do not fail the check.

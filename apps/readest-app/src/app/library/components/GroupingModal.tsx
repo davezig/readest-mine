@@ -69,13 +69,16 @@ const GroupingModal: React.FC<GroupingModalProps> = ({
     },
   });
   const editorRef = useRef<HTMLInputElement>(null);
+  const listRef = useRef<HTMLUListElement>(null);
   const iconSize = useResponsiveSize(16);
 
   const allGroups = getGroups();
   const currentGroups = getGroupsByParent(currentPath);
   const groupNameUpdatedAt = useMemo(() => buildGroupNameUpdatedAt(libraryBooks), [libraryBooks]);
   const sortedCurrentGroups = [...currentGroups].sort(
-    (a, b) => (groupNameUpdatedAt.get(b.name) ?? 0) - (groupNameUpdatedAt.get(a.name) ?? 0),
+    (a, b) =>
+      Number(b.id === newGroup?.id) - Number(a.id === newGroup?.id) ||
+      (groupNameUpdatedAt.get(b.name) ?? 0) - (groupNameUpdatedAt.get(a.name) ?? 0),
   );
   const currentGroupsList =
     newGroup &&
@@ -195,7 +198,10 @@ const GroupingModal: React.FC<GroupingModalProps> = ({
           });
         savingRef.current = true;
         try {
-          await saveBookshelfGroupChanges(envConfig, base, draft, changed);
+          await saveBookshelfGroupChanges(envConfig, base, draft, changed, {
+            from: oldGroupName,
+            to: groupName,
+          });
         } catch {
           eventDispatcher.dispatch('toast', {
             type: 'error',
@@ -218,6 +224,7 @@ const GroupingModal: React.FC<GroupingModalProps> = ({
         setNewGroup(newGroup);
         setSelectedGroup(newGroup);
         setShowInput(false);
+        if (listRef.current) listRef.current.scrollTop = 0;
         const parentGroup = getParentPath(groupName);
         if (parentGroup) {
           setCurrentPath(parentGroup);
@@ -294,7 +301,7 @@ const GroupingModal: React.FC<GroupingModalProps> = ({
       <div
         ref={divRef}
         className={clsx(
-          'modal-box bg-base-100 overflow-y-auto rounded-2xl shadow-xl',
+          'modal-box bg-base-100 flex flex-col overflow-y-auto rounded-2xl shadow-xl',
           'max-h-[85%] w-[95%] min-w-64 max-w-[440px] p-6 sm:w-[70%]',
         )}
       >
@@ -356,7 +363,7 @@ const GroupingModal: React.FC<GroupingModalProps> = ({
                 )}
                 onClick={() => handleConfirmCreateGroup()}
               >
-                <div className='pr-1 align-bottom text-base text-blue-500 sm:text-sm'>
+                <div className='pe-1 align-bottom text-base text-blue-500 sm:text-sm'>
                   {_('Save')}
                 </div>
               </button>
@@ -371,7 +378,7 @@ const GroupingModal: React.FC<GroupingModalProps> = ({
               onClick={handleNavigateBack}
               className='hover:bg-base-300 flex items-center gap-1 rounded-sm px-2 py-1'
             >
-              <IoMdArrowBack size={iconSize} />
+              <IoMdArrowBack size={iconSize} className='rtl:-scale-x-100' />
             </button>
             <button
               onClick={() => handleNavigateToPath(undefined)}
@@ -383,7 +390,10 @@ const GroupingModal: React.FC<GroupingModalProps> = ({
               const isLast = index === array.length - 1;
               return (
                 <React.Fragment key={index}>
-                  <MdChevronRight size={iconSize} className='text-neutral-content' />
+                  <MdChevronRight
+                    size={iconSize}
+                    className='text-neutral-content rtl:-scale-x-100'
+                  />
                   {isLast ? (
                     <span className='truncate rounded-sm px-2 py-1'>{crumb.name}</span>
                   ) : (
@@ -401,7 +411,10 @@ const GroupingModal: React.FC<GroupingModalProps> = ({
         )}
 
         {/* Groups list */}
-        <ul className='groups-list mt-4 grid grid-cols-2 gap-2 overflow-x-hidden'>
+        <ul
+          ref={listRef}
+          className='groups-list mt-4 grid min-h-11 grid-cols-2 gap-2 overflow-y-auto overscroll-contain empty:hidden'
+        >
           {currentGroupsList.map((group, index) => {
             const displayName = getDisplayName(group.name);
             const hasChildren = allGroups.some((g) => g.name.startsWith(group.name + '/'));
@@ -431,7 +444,7 @@ const GroupingModal: React.FC<GroupingModalProps> = ({
                     onClick={() => handleNavigateToGroup(group)}
                     className='hover:bg-base-300 flex shrink-0 items-center rounded-md px-1'
                   >
-                    <MdChevronRight size={iconSize} />
+                    <MdChevronRight size={iconSize} className='rtl:-scale-x-100' />
                   </button>
                 )}
               </div>
@@ -440,7 +453,7 @@ const GroupingModal: React.FC<GroupingModalProps> = ({
         </ul>
 
         {/* Footer actions */}
-        <div className='mt-6 flex justify-end gap-x-8 p-2'>
+        <div className='mt-6 flex shrink-0 justify-end gap-x-8 p-2'>
           <button onClick={onCancel} className='flex items-center'>
             {_('Cancel')}
           </button>

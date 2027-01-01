@@ -57,13 +57,15 @@ it.each([
   range.selectNodeContents(text);
   h.caret.mockReturnValue(range);
   const selection = { range, index: 0 } as TextSelection;
-  const { getAllByTestId } = render(
+  const isHandleDragged = { current: false };
+  const { getAllByTestId, unmount } = render(
     <AnnotationRangeEditor
       bookKey='book'
       isVertical={false}
       annotation={{} as BookNote}
       selection={selection}
       handleColor='#FFFF00'
+      isHandleDragged={isHandleDragged}
       getAnnotationText={async () => 'one two three'}
       setSelection={vi.fn()}
       onStartEdit={vi.fn()}
@@ -87,4 +89,12 @@ it.each([
   expect(x).toBeCloseTo(inFrame ? 200 : 130);
   expect(y).toBeCloseTo(inFrame ? 80 / 0.6 - 2 : 98);
   expect(h.apply).toHaveBeenCalledWith(range, 0, false, true);
+  // One object for the whole drag, which keeps the column it is in
+  fireEvent(handle, pointer('pointermove'));
+  expect(h.caret.mock.calls.at(-1)![5]).toBe(h.caret.mock.calls.at(-2)![5]);
+  expect(h.caret.mock.calls.at(-1)![5]).toMatchObject({ node: text, last: text });
+  // Closed during the drag, it gets no pointerup
+  expect(isHandleDragged.current).toBe(true);
+  unmount();
+  expect(isHandleDragged.current).toBe(false);
 });

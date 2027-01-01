@@ -4,11 +4,13 @@ import { useSettingsStore } from '@/store/settingsStore';
 import type { CustomTTSService } from '@/types/customTTS';
 import { getAccessToken } from '@/utils/access';
 import { NativeTTSClient } from './NativeTTSClient';
+import { NEUTTS_PROVIDER_ID, NeuTTSProvider } from './providers/neutts';
 import {
   CUSTOM_TTS_PROVIDER_ID,
   OpenAICompatibleSpeechProvider,
 } from './providers/openaiCompatible';
 import { fetchReadestVoicePreview } from './providers/readest';
+import { getSpokenText } from './spokenText';
 import { asTTSController, ttsSessionManager } from './TTSSessionManager';
 
 // Voice previews: a short passage spoken by one voice, straight from its
@@ -35,6 +37,7 @@ const PREVIEW_ENGINES = new Set([
   EDGE_TTS_ENGINE,
   READEST_TTS_ENGINE,
   CUSTOM_TTS_PROVIDER_ID,
+  NEUTTS_PROVIDER_ID,
   WEB_SPEECH_ENGINE,
   NATIVE_TTS_ENGINE,
 ]);
@@ -147,7 +150,7 @@ const speakWebSpeech = ({ voiceId, lang, text }: VoicePreview, rate: number, sig
   new Promise<void>((resolve, reject) => {
     const synth = window.speechSynthesis;
     const voice = synth.getVoices().find((v) => (v.voiceURI || v.name) === voiceId);
-    const current = new SpeechSynthesisUtterance(text);
+    const current = new SpeechSynthesisUtterance(getSpokenText(text, lang)?.text ?? text);
     if (voice) current.voice = voice;
     current.lang = voice?.lang ?? lang;
     current.rate = rate;
@@ -207,6 +210,14 @@ export const playVoicePreview = async (
   } else if (engine === CUSTOM_TTS_PROVIDER_ID) {
     const provider = new OpenAICompatibleSpeechProvider(customServices, async () => true);
     data = (await provider.synthesize({ lang, text, voice: voiceId, pitch: 1 }, signal)).audio;
+  } else if (engine === NEUTTS_PROVIDER_ID) {
+    const provider = new NeuTTSProvider();
+    try {
+      data = (await provider.synthesize({ lang, text, voice: voiceId, pitch: 1 }, signal)).audio;
+    } finally {
+      // Frees the model; a reading session opens it again when it goes on.
+      await provider.shutdown();
+    }
   } else {
     throw new Error(`No preview for ${engine}`);
   }

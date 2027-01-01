@@ -1,4 +1,4 @@
-import { render, waitFor } from '@testing-library/react';
+import { cleanup, render, waitFor } from '@testing-library/react';
 import { expect, it, vi } from 'vitest';
 import type { ComponentProps } from 'react';
 import { EPUB } from 'foliate-js/epub.js';
@@ -22,10 +22,11 @@ const { readerState, openGate, bookDataState, fontState } = vi.hoisted(() => {
     openGate: { pending: null as Promise<void> | null, started: false },
     readerState: {
       setProgress: vi.fn(),
+      getProgress: () => null,
       getViewState: () => ({}),
-      getViewSettings: () => ({ writingMode: 'auto' }),
-      setView: () => {},
-      setViewInited: () => {},
+      getViewSettings: (): object => ({ writingMode: 'auto' }),
+      setView: vi.fn(),
+      setViewInited: vi.fn(),
     },
   };
 });
@@ -50,6 +51,7 @@ vi.mock('@/store/themeStore', () => {
 vi.mock('@/store/customFontStore', () => ({
   useCustomFontStore: () => ({
     getLoadedFonts: () => [],
+    loadUsedFonts: async () => {},
     getAvailableFonts: () => fontState.availableFonts,
     loadFont: (env: unknown, id: string) => fontState.loadFont(env, id),
   }),
@@ -69,6 +71,7 @@ vi.mock('@/types/view', () => ({
         await openGate.pending;
       },
       init: async () => {},
+      close: vi.fn(),
       goToFraction: async () => {},
       renderer: anyCall,
     });
@@ -97,6 +100,7 @@ vi.mock('@/app/reader/hooks/useIframeEvents', () => ({
   useTouchEvent: () => ({}),
   useOpenMediaEvent: () => {},
 }));
+vi.mock('@/app/reader/hooks/useFormFields', () => ({ useFormFields: () => {} }));
 vi.mock('@/app/reader/hooks/useCapturedTurn', () => ({
   useCapturedTurn: () => {},
   applyPageTurnAttributes: () => {},
@@ -167,19 +171,56 @@ it('leaves no transformTarget listeners when the reader closes while the book is
   const { live, props } = setup();
   const { unmount } = render(<FoliateViewer {...props} />);
   await waitFor(() => expect(openGate.started).toBe(true));
+  const stale = document.querySelector<HTMLElement & { close: () => void }>('foliate-view')!;
   unmount();
+  readerState.setView.mockClear();
+  readerState.setViewInited.mockClear();
   finishOpen();
   await new Promise((resolve) => setTimeout(resolve, 0));
   expect(live.size).toBe(0);
+  expect(stale.close).toHaveBeenCalledOnce();
+  expect(readerState.setView).not.toHaveBeenCalled();
+  expect(readerState.setViewInited).not.toHaveBeenCalled();
+});
+
+// Trim White Margins remounts the viewer. Until the new view opens, the store
+// must not hand the closed view to page turns or to closing the book.
+it('leaves no closed view in the store while a trim toggle reopens a comic', async () => {
+  openGate.pending = null;
+  const store: { view: unknown; inited: boolean } = { view: null, inited: false };
+  readerState.getViewState = () => store;
+  readerState.setView.mockImplementation((_key: string, view: unknown) => {
+    store.view = view;
+  });
+  readerState.setViewInited.mockImplementation((_key: string, inited: boolean) => {
+    store.inited = inited;
+  });
+  try {
+    const { props } = setup();
+    bookDataState.bookData = { book: { format: 'CBZ' } };
+    const { rerender } = render(<FoliateViewer key='trim-off' {...props} />);
+    await waitFor(() => expect(store.inited).toBe(true));
+    const stale = store.view as { close: () => void };
+    openGate.pending = new Promise<void>(() => {});
+    rerender(<FoliateViewer key='trim-on' {...props} />);
+    await waitFor(() => expect(stale.close).toHaveBeenCalledOnce());
+    expect(store.view).not.toBe(stale);
+    expect(store.inited).toBe(false);
+  } finally {
+    readerState.getViewState = () => ({});
+    readerState.setView.mockReset();
+    readerState.setViewInited.mockReset();
+  }
 });
 
 // Manifest media types are hand-written; a section must not dodge the
 // sanitizers through casing, parameters, or an XML type that still renders
 // as an active document.
-async function transform(type: string, name: string, data: unknown) {
+async function transform(type: string, name: string, data: unknown, isFixedLayout = false) {
   openGate.pending = null;
   const { live, props, transformTarget } = setup();
   bookDataState.bookData = {
+    isFixedLayout,
     bookDoc: { sections: [{ id: 'OPS/chapter.xml' }, { id: 'OPS/cover.svg' }] },
   };
   render(<FoliateViewer {...props} />);
@@ -203,6 +244,24 @@ it('serves an XML section as plain text', async () => {
   const { result, type } = await transform('text/xml', 'OPS/chapter.xml', blob);
   expect(type).toBe('text/plain');
   expect(result).toBe(blob);
+});
+
+it('adds the fallback fonts to the stylesheets of a reflowable book only', async () => {
+  const css = 'p { font-family: Songti; }';
+  const settings = readerState.getViewSettings;
+  readerState.getViewSettings = () => ({ ...settings(), fallbackFonts: ['Plane 2'] });
+  vi.stubGlobal('CSS', { supports: () => true }); // Not in jsdom.
+  try {
+    const reflowable = await transform('text/css', 'OPS/style.css', css);
+    expect(reflowable.result).toMatch(/Songti, .*var\(--fallback-fonts, \)/);
+    cleanup();
+    // Laid out for its own fonts, a fixed page is left as the book wrote it (#5649).
+    const fixed = await transform('text/css', 'OPS/style.css', css, true);
+    expect(fixed.result).toBe(css);
+  } finally {
+    readerState.getViewSettings = settings;
+    vi.unstubAllGlobals();
+  }
 });
 
 it('leaves the type of a non-section resource alone apart from normalizing it', async () => {

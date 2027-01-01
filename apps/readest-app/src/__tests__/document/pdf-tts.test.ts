@@ -364,6 +364,50 @@ describe('PDF TTS', () => {
       expect(readAll(cjk).map(stripTags).join('')).toBe('这是第一行和第二行。');
     });
 
+    it('starts a CJK sentence at its opening quote (#8217)', () => {
+      const doc = createWrappedPDFDoc([
+        ['小家伙正在发脾气，把麦片往墙上摔。“臭小子。”'],
+        ['德思礼先生嘟哝了一句。'],
+      ]);
+      expect(readAll(doc).map(stripTags)).toEqual([
+        '小家伙正在发脾气，把麦片往墙上摔。',
+        '“臭小子。”',
+        '德思礼先生嘟哝了一句。',
+      ]);
+    });
+
+    it('keeps a title, initials and dotted capitals in their sentence', () => {
+      const doc = createWrappedPDFDoc([
+        ['Dr. Smith met J. R. R. Tolkien in the U.S. Army. Then Mr.'],
+        ['Jones left. I did it. Then I left.'],
+      ]);
+      const tts = new TTS(doc, textWalker, createTTSNodeFilter(), highlight, 'sentence');
+      const blocks: string[] = [];
+      for (let ssml = tts.start(); ssml; ssml = tts.next()) blocks.push(stripTags(ssml));
+      expect(blocks).toEqual([
+        'Dr. Smith met J. R. R. Tolkien in the U.S. Army.',
+        'Then Mr. Jones left.',
+        'I did it.',
+        'Then I left.',
+      ]);
+    });
+
+    it('keeps a Romanian abbreviation in its sentence', () => {
+      const doc = createWrappedPDFDoc([
+        ['Dl. Pop stă pe str. Mihai Eminescu nr.'],
+        ['5. Îl cheamă Alin. Apoi pleacă.'],
+      ]);
+      doc.documentElement.lang = 'ro';
+      const tts = new TTS(doc, textWalker, createTTSNodeFilter(), highlight, 'sentence');
+      const blocks: string[] = [];
+      for (let ssml = tts.start(); ssml; ssml = tts.next()) blocks.push(stripTags(ssml));
+      expect(blocks).toEqual([
+        'Dl. Pop stă pe str. Mihai Eminescu nr. 5.',
+        'Îl cheamă Alin.',
+        'Apoi pleacă.',
+      ]);
+    });
+
     it('reads the same text when the page is read aloud again', () => {
       const doc = createWrappedPDFDoc([
         ['the ideality of a language is explanator-'],

@@ -6,10 +6,15 @@ on:
     branches: [main]
 permissions:
   contents: read
+# A new push to a PR replaces the run for its previous commit. Each push to
+# main and each manual rerun keep their own runs.
+concurrency:
+  group: pr-checks-${{ github.run_attempt == '1' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
 jobs:
-  # Outside PRs must link an issue and attribute every commit to an agent and
-  # model (CONTRIBUTING.md); every other job waits on this and is skipped when
-  # it fails. pr-gate.yml posts the explanation on the PR.
+  # Outside PRs must link an issue and attribute their last commit to an agent
+  # and model (CONTRIBUTING.md); every other job waits on this and is skipped
+  # when it fails. pr-gate.yml posts the explanation on the PR.
   gate:
     name: CI gate
     runs-on: ubuntu-latest
@@ -40,11 +45,11 @@ jobs:
       pull-requests: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: cachix/install-nix-action@bb0495a1086c46893eee56f32fd192dfe4a15bb9
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c
       # skipPush is a cachix-action input, not an install-nix-action one. The
       # cache is public, so pulling needs no token at all; omitting authToken
       # keeps the push token out of PR-triggered builds entirely.
-      - uses: cachix/cachix-action@38b082610b782e7e93e209c35fd730d399dee866
+      - uses: cachix/cachix-action@982fc1dcbd6f7b2fc2fffb14df5755bd482f4a1d
         with:
           name: readest
           skipPush: true
@@ -87,17 +92,11 @@ jobs:
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
       - name: Install minimal stable with clippy and rustfmt
         if: steps.changes.outputs.tauri == 'true'
-        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
         with:
           toolchain: stable
           override: true
           components: rustfmt, clippy
-      - name: Cache apt packages
-        if: steps.changes.outputs.tauri == 'true'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: /var/cache/apt/archives
-          key: apt-rust-lint-${{ runner.os }}
       - name: Install system dependencies
         if: steps.changes.outputs.tauri == 'true'
         run: |
@@ -137,7 +136,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          submodules: 'true'
+          sparse-checkout: apps/readest.koplugin/native
       - name: detect localsend-bin changes
         id: changes
         uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4
@@ -150,7 +149,7 @@ jobs:
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
       - name: Install minimal stable with clippy and rustfmt
         if: steps.changes.outputs.native == 'true'
-        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
         with:
           toolchain: stable
           override: true
@@ -182,7 +181,7 @@ jobs:
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
       - name: setup node
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v6
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v6
         with:
           node-version: 24
           cache: pnpm
@@ -240,7 +239,7 @@ jobs:
 
   # The jsdom unit suite is the slowest part of the PR checks, so it is split
   # across two parallel shards (vitest --shard). The browser tests run in
-  # test_web_browser; koplugin + browser-extension tests in test_extensions.
+  # test_web_browser; koplugin, browser-extension and WebKit tests in test_extensions.
   test_web_app:
     needs: gate
     runs-on: ubuntu-24.04
@@ -257,7 +256,7 @@ jobs:
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
       - name: setup node
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v6
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v6
         with:
           node-version: 24
           cache: pnpm
@@ -271,21 +270,31 @@ jobs:
         working-directory: apps/readest-app
         run: pnpm test:pr:web:unit --shard=${{ matrix.shard }}/2
 
+  # Keep the workers at 4: with 7 the CPU was over 80% busy, and tests that depend
+  # on timing failed.
   test_web_browser:
     needs: gate
     # Pinned: our Playwright (1.60) has no Chromium build for ubuntu26.04,
     # which ubuntu-latest now resolves to on some runners.
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          submodules: 'true'
+
+      - name: checkout the submodules the tests import
+        run: >-
+          git submodule update --init --depth 1 --jobs 4
+          packages/foliate-js packages/js-mdict packages/simplecc-wasm
+          apps/readest-app/src-tauri/plugins/tauri-plugin-turso
 
       - name: setup pnpm
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
       - name: setup node
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v6
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v6
         with:
           node-version: 24
           cache: pnpm
@@ -296,37 +305,34 @@ jobs:
           pnpm install --frozen-lockfile --prefer-offline && pnpm setup-vendors
 
       - name: cache playwright browsers
-        id: playwright-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ms-playwright
-          key: playwright-chromium-webkit-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
+          key: playwright-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
 
-      - name: install playwright browsers
+      # The runner has Chrome, and with it every library Chromium needs. Of what
+      # `playwright install-deps` installs, only the fonts are missing.
+      - name: install playwright browsers and fonts
         working-directory: apps/readest-app
         run: |
-          if [ "${{ steps.playwright-cache.outputs.cache-hit }}" = 'true' ]; then
-            npx playwright install-deps chromium webkit
-          else
-            npx playwright install --with-deps chromium webkit
-          fi
+          npx playwright install chromium
+          cd "$(mktemp -d)"
+          fonts='fonts-freefont-ttf fonts-ipafont-gothic fonts-tlwg-loma-otf fonts-unifont fonts-wqy-zenhei'
+          apt-get download $fonts || (sudo apt-get update && apt-get download $fonts)
+          for deb in *.deb; do sudo dpkg-deb -x "$deb" /; done
+          fc-cache -f
 
-      - name: run web browser tests
+      - name: run web browser tests (shard ${{ matrix.shard }}/2)
         working-directory: apps/readest-app
-        run: pnpm test:browser
+        run: pnpm test:browser --maxWorkers=4 --shard=${{ matrix.shard }}/2
 
-      # The tests listed in vitest.browser.webkit.config.mts, in WebKit: the
-      # engine of the macOS and iOS apps, which paginates differently
-      - name: run WebKit browser tests
-        working-directory: apps/readest-app
-        run: pnpm test:browser:webkit
-
-  # Browser-extension tests + build always run. The koplugin lint + Lua tests
+  # Browser-extension tests + build and the WebKit tests always run. The koplugin lint + Lua tests
   # (and the ~45s LuaJIT/busted install they need) only run when the koplugin
   # sources changed, so most PRs skip that cost entirely.
   test_extensions:
     needs: gate
-    runs-on: ubuntu-latest
+    # Pinned for the same reason as test_web_browser.
+    runs-on: ubuntu-24.04
     # pull-requests: read lets dorny/paths-filter list a PR's changed files
     # via the REST API (the top-level grant is contents: read only).
     permissions:
@@ -349,7 +355,7 @@ jobs:
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
       - name: setup node
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v6
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v6
         with:
           node-version: 24
           cache: pnpm
@@ -366,13 +372,6 @@ jobs:
       - name: build browser extension
         working-directory: apps/readest-app
         run: pnpm build-browser-ext
-
-      - name: cache apt packages
-        if: steps.changes.outputs.koplugin == 'true'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: /var/cache/apt/archives
-          key: apt-test-koplugin-${{ runner.os }}
 
       - name: install LuaJIT + busted (for koplugin lint + tests)
         if: steps.changes.outputs.koplugin == 'true'
@@ -397,6 +396,29 @@ jobs:
         if: steps.changes.outputs.koplugin == 'true'
         working-directory: apps/readest-app
         run: pnpm test:lua
+
+      - name: cache playwright browsers
+        id: playwright-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-webkit-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
+
+      - name: install playwright browsers
+        working-directory: apps/readest-app
+        run: |
+          if [ "${{ steps.playwright-cache.outputs.cache-hit }}" = 'true' ]; then
+            npx playwright install-deps webkit
+          else
+            npx playwright install --with-deps webkit
+          fi
+
+      # The tests listed in vitest.browser.webkit.config.mts, in WebKit: the
+      # engine of the macOS and iOS apps, which paginates differently. They come
+      # last, so a failure here doesn't skip the koplugin tests.
+      - name: run WebKit browser tests
+        working-directory: apps/readest-app
+        run: pnpm test:browser:webkit
 
   # The desktop app build + webdriver tests need a full Rust compile, by far
   # the slowest PR check, so every step after checkout is skipped when neither
@@ -440,7 +462,7 @@ jobs:
 
       - name: setup node
         if: steps.changes.outputs.tauri == 'true'
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v6
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v6
         with:
           node-version: 24
           cache: pnpm
@@ -468,7 +490,7 @@ jobs:
 
       - name: install Rust toolchain
         if: steps.changes.outputs.tauri == 'true'
-        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
         with:
           toolchain: stable
           # This action defaults RUSTFLAGS to -D warnings. Path-patched
@@ -482,7 +504,7 @@ jobs:
           # configured with cache-workspace-crates for the vendored tauri fork).
           cache: false
 
-      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         if: steps.changes.outputs.tauri == 'true'
         with:
           # cache-workspace-crates caches the path/workspace crates too: the
@@ -499,12 +521,6 @@ jobs:
           cache-all-crates: 'true'
           cache-workspace-crates: 'true'
 
-      - name: Cache apt packages
-        if: steps.changes.outputs.tauri == 'true'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: /var/cache/apt/archives
-          key: apt-tauri-${{ runner.os }}
       - name: install system dependencies
         if: steps.changes.outputs.tauri == 'true'
         run: |

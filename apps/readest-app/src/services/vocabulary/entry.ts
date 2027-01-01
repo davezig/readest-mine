@@ -4,7 +4,7 @@ export const MAX_OCCURRENCES = 20;
 
 // Anything that isn't a letter, mark or number at either end: quotes,
 // brackets, commas, CJK punctuation.
-const EDGE_PUNCT = /^[^\p{L}\p{M}\p{N}]+|[^\p{L}\p{M}\p{N}]+$/gu;
+export const EDGE_PUNCT = /^[^\p{L}\p{M}\p{N}]+|[^\p{L}\p{M}\p{N}]+$/gu;
 
 export const normalizeWordKey = (word: string): string =>
   word.replace(/[’‘]/g, "'").replace(EDGE_PUNCT, '').toLowerCase();
@@ -45,8 +45,12 @@ export const extractSentence = (before: string, word: string, after: string): st
 };
 
 // The same sentence in the same book is one occurrence; its CFI can shift
-// (Word Lens hint markup), so it isn't part of the identity.
-const occurrenceKey = (o: VocabularyOccurrence) => `${o.bookHash ?? ''}|${o.sentence}`;
+// (Word Lens hint markup), so it isn't part of the identity. A book with no
+// hash (a CrossPoint lookup from outside the library) goes by its title.
+// NUL is ignored: the server saves sentences without it (Postgres can't store
+// it), and the saved copy must match the local one it came from.
+const occurrenceKey = (o: VocabularyOccurrence) =>
+  `${o.bookHash ?? o.bookTitle ?? ''}|${o.sentence.replace(/\u0000/g, '')}`;
 
 const normalizeOccurrences = (list: VocabularyOccurrence[]): VocabularyOccurrence[] => {
   const seen = new Set<string>();
@@ -77,6 +81,13 @@ const tieKey = (e: VocabularyEntry) =>
 const aWins = (a: VocabularyEntry, b: VocabularyEntry) =>
   a.modifiedAt !== b.modifiedAt ? a.modifiedAt > b.modifiedAt : tieKey(a) >= tieKey(b);
 
+type Group = VocabularyEntry['group'];
+const newerGroup = (a: Group, b: Group): Group => {
+  // An older app sends none: the other copy knows better.
+  if (!a || !b) return a ?? b;
+  return (a.at !== b.at ? a.at > b.at : a.parent >= b.parent) ? a : b;
+};
+
 /**
  * Merge two copies of one entry. The side changed last wins the state, hint
  * and tombstone; sentences are unioned. A delete drops every sentence from
@@ -86,6 +97,10 @@ const aWins = (a: VocabularyEntry, b: VocabularyEntry) =>
 export const mergeEntries = (a: VocabularyEntry, b: VocabularyEntry): VocabularyEntry => {
   const [winner, loser] = aWins(a, b) ? [a, b] : [b, a];
   const { dirty: _dirty, ...base } = winner;
+  const group = newerGroup(a.group, b.group);
+  // A delete takes the word out of its group, so looking it up again starts afresh.
+  const gone = Math.max(a.deletedAt ?? 0, b.deletedAt ?? 0);
+  if (group) base.group = group.at > gone ? group : { parent: '', at: gone };
   if (winner.deletedAt) {
     // Lookups don't move modifiedAt, so a device that missed the delete can
     // hold sentences from after it: those bring the word back, unmarked.

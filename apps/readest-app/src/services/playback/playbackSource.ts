@@ -48,7 +48,7 @@ export const SKIP_BACKWARD_SEC = 15;
  * Event contract (names kept from TTS so TTSController conforms unchanged):
  *  - 'tts-state-change'   detail: { state: PlaybackState }
  *  - 'tts-speak-mark'     detail: TTSMark (drives lock-screen metadata + position)
- *  - 'tts-session-ended'  detail: { reason: 'ended' | 'error' }
+ *  - 'tts-session-ended'  detail: { reason: 'ended' | 'error', message?: string }
  *  - 'tts-highlight-mark' detail: { cfi: string } (TTS only; audiobooks never emit)
  */
 export interface PlaybackSource extends EventTarget {
@@ -56,6 +56,18 @@ export interface PlaybackSource extends EventTarget {
   readonly state: PlaybackState;
   readonly terminated: boolean;
   readonly isViewAttached: boolean;
+  readonly supportsPassageHighlight?: boolean;
+  /**
+   * The audio plays in the native-tts plugin's playout player, which Android's
+   * media service can then pause and resume while this page is frozen.
+   */
+  readonly nativePlayout?: boolean;
+  /** Read Aloud plays a recording streamed from the BookOrbit server. */
+  readonly streamsBookOrbit?: boolean;
+  /** Current playback speed multiplier (unscaled audiobook clock). */
+  readonly rate?: number;
+  /** Whether small skips step by recording seconds (15s/30s) instead of sentences. */
+  usesAudioTransport?(): boolean;
   stopAtChapterEnd: boolean;
   start(): Promise<void>;
   pause(): Promise<void>;

@@ -1,6 +1,6 @@
 import clsx from 'clsx';
 import React from 'react';
-import { Position } from '@/utils/sel';
+import { Position, Rect } from '@/utils/sel';
 import { useResponsiveSize } from '@/hooks/useResponsiveSize';
 import { BookNote, HighlightColor, HighlightStyle } from '@/types/book';
 import Popup from '@/components/Popup';
@@ -8,6 +8,7 @@ import AnnotationToolButton from './AnnotationToolButton';
 import AnnotationNoteEditor from './AnnotationNoteEditor';
 import AnnotationNotes from './AnnotationNotes';
 import HighlightOptions from './HighlightOptions';
+import MoreTools from './MoreTools';
 
 export interface AnnotationNoteEditorTarget {
   value: string;
@@ -15,17 +16,29 @@ export interface AnnotationNoteEditorTarget {
   onCancel: () => void;
 }
 
+interface ToolbarButton {
+  tooltipText: string;
+  Icon: React.ElementType;
+  onClick: () => void;
+  disabled?: boolean;
+  visible?: boolean;
+  /** Drawn with a separator before it, opening a group of tools. */
+  separatorBefore?: boolean;
+  /** Set on the More button: whether its panel is open. */
+  expanded?: boolean;
+}
+
 interface AnnotationPopupProps {
   bookKey: string;
-  dir: 'ltr' | 'rtl';
   isVertical: boolean;
-  buttons: Array<{
-    tooltipText: string;
-    Icon: React.ElementType;
-    onClick: () => void;
-    disabled?: boolean;
-    visible?: boolean;
-  }>;
+  buttons: ToolbarButton[];
+  /** Set while the More panel is open. It takes the style/color strip's place. */
+  moreTools?: {
+    buttons: ToolbarButton[];
+    /** The book cell's safe region, in the coordinates of `position`. */
+    bounds: Rect;
+    onClose: () => void;
+  } | null;
   notes: BookNote[];
   /**
    * Set while the Annotate action is collecting a note for the selection. It
@@ -42,6 +55,8 @@ interface AnnotationPopupProps {
   selectedColor: HighlightColor;
   popupWidth: number;
   popupHeight: number;
+  /** Set when the tools wrap onto more than one row: how many go in a row. */
+  toolbarColumns?: number;
   globalToggleAvailable?: boolean;
   globalToggleActive?: boolean;
   onToggleGlobal?: () => void;
@@ -51,9 +66,9 @@ interface AnnotationPopupProps {
 
 const AnnotationPopup: React.FC<AnnotationPopupProps> = ({
   bookKey,
-  dir,
   isVertical,
   buttons,
+  moreTools,
   notes,
   noteEditor,
   onEditNote,
@@ -64,6 +79,7 @@ const AnnotationPopup: React.FC<AnnotationPopupProps> = ({
   selectedColor,
   popupWidth,
   popupHeight,
+  toolbarColumns,
   globalToggleAvailable,
   globalToggleActive,
   onToggleGlobal,
@@ -97,7 +113,7 @@ const AnnotationPopup: React.FC<AnnotationPopupProps> = ({
     // still makes the stacking context without moving anything.
     // `pointer-events-none` keeps the cell-covering wrapper from swallowing
     // the taps outside the popup that dismiss it.
-    <div dir={dir} className='pointer-events-none absolute inset-0 z-[43]'>
+    <div className='pointer-events-none absolute inset-0 z-[43]'>
       <Popup
         width={boxWidth}
         height={boxHeight}
@@ -108,32 +124,86 @@ const AnnotationPopup: React.FC<AnnotationPopupProps> = ({
           'selection-popup pointer-events-auto',
           (notes.length > 0 || noteEditor) && 'bg-transparent',
         )}
-        onDismiss={onDismiss}
+        // Escape and Back close the More panel first.
+        onDismiss={moreTools?.onClose ?? onDismiss}
       >
         <div className={clsx('flex h-full gap-4', isVertical ? 'flex-row' : 'flex-col')}>
           <div
             className={clsx(
-              'selection-buttons flex h-full w-full items-center justify-between p-2',
-              isVertical
-                ? 'flex-col overflow-y-auto'
-                : 'flex-row overflow-x-auto overflow-y-hidden',
+              'selection-buttons h-full w-full p-2',
+              toolbarColumns
+                ? 'grid place-content-evenly place-items-center'
+                : [
+                    'flex items-center justify-between',
+                    isVertical
+                      ? 'flex-col overflow-y-auto'
+                      : 'flex-row overflow-x-auto overflow-y-hidden',
+                  ],
               (notes.length > 0 || noteEditor) && 'hidden',
             )}
-            style={{ scrollbarWidth: 'none', msOverflowStyle: 'none' }}
+            style={
+              toolbarColumns
+                ? isVertical
+                  ? {
+                      gridAutoFlow: 'column',
+                      gridTemplateRows: `repeat(${toolbarColumns}, minmax(0, 1fr))`,
+                    }
+                  : { gridTemplateColumns: `repeat(${toolbarColumns}, minmax(0, 1fr))` }
+                : { scrollbarWidth: 'none', msOverflowStyle: 'none' }
+            }
           >
-            {buttons.map((button, index) => {
-              if (button.visible === false) return null;
-              return (
-                <AnnotationToolButton
-                  key={index}
-                  showTooltip={!highlightOptionsVisible}
-                  tooltipText={button.tooltipText}
-                  Icon={button.Icon}
-                  onClick={button.onClick}
-                  disabled={button.disabled}
-                />
-              );
-            })}
+            {buttons
+              .filter((button) => button.visible !== false)
+              .map((button, index) => {
+                const tool = (
+                  <AnnotationToolButton
+                    key={index}
+                    showTooltip={!highlightOptionsVisible}
+                    tooltipText={button.tooltipText}
+                    Icon={button.Icon}
+                    onClick={button.onClick}
+                    disabled={button.disabled}
+                    expanded={button.expanded}
+                  />
+                );
+                if (!button.separatorBefore) return tool;
+                // In one row the separator is a flex item of no size, which
+                // justify-between sets midway between its two tools.
+                if (!toolbarColumns) {
+                  return (
+                    <React.Fragment key={index}>
+                      <span
+                        aria-hidden='true'
+                        className={clsx(
+                          'toolbar-separator bg-base-content/25 shrink-0',
+                          isVertical ? '-mb-px h-px w-5' : '-me-px h-5 w-px',
+                        )}
+                      />
+                      {tool}
+                    </React.Fragment>
+                  );
+                }
+                // In wrapped rows it draws on the grid line before its tool,
+                // which sits centred in its cell; a row's first tool has none.
+                if (index % toolbarColumns === 0) return tool;
+                return (
+                  <div
+                    key={index}
+                    className='relative flex items-center justify-center place-self-stretch'
+                  >
+                    <span
+                      aria-hidden='true'
+                      className={clsx(
+                        'toolbar-separator bg-base-content/25 absolute',
+                        isVertical
+                          ? 'left-1/2 top-0 h-px w-5 -translate-x-1/2'
+                          : 'start-0 top-1/2 h-5 w-px -translate-y-1/2',
+                      )}
+                    />
+                    {tool}
+                  </div>
+                );
+              })}
           </div>
           {noteEditor ? (
             <AnnotationNoteEditor
@@ -182,6 +252,19 @@ const AnnotationPopup: React.FC<AnnotationPopupProps> = ({
               popupWidth={boxWidth}
               popupHeight={boxHeight}
               onDismiss={onDismiss}
+            />
+          ) : moreTools ? (
+            <MoreTools
+              buttons={moreTools.buttons}
+              toolbar={{
+                left: position.point.x,
+                top: position.point.y,
+                right: position.point.x + boxWidth,
+                bottom: position.point.y + boxHeight,
+              }}
+              bounds={moreTools.bounds}
+              dir={trianglePosition.dir!}
+              onClose={moreTools.onClose}
             />
           ) : (
             highlightOptionsVisible && (

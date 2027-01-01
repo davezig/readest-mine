@@ -2,16 +2,25 @@ package com.bilingify.readest
 
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import android.view.ActionMode
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.webkit.WebView
-import android.net.Uri
 import android.util.Log
+import android.content.ComponentName
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Color
+import android.graphics.drawable.ColorDrawable
 import android.app.ActivityManager
 import android.content.res.Configuration
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.widget.FrameLayout
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
 import androidx.activity.enableEdgeToEdge
@@ -19,10 +28,10 @@ import androidx.activity.OnBackPressedCallback
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import app.tauri.plugin.JSArray
-import app.tauri.plugin.JSObject
 import com.readest.native_bridge.HyperOsPenEngine
 import com.readest.native_bridge.KeyDownInterceptor
+import com.readest.native_bridge.LaunchPlaceholderHost
+import com.readest.native_bridge.LaunchTheme
 import com.readest.native_bridge.NativeBridgePlugin
 import com.readest.native_bridge.PenEngine
 import com.readest.native_bridge.SelectionMenuSuppressor
@@ -38,8 +47,35 @@ internal fun shouldCaptureNativeLearnKey(keyCode: Int): Boolean = when (keyCode)
     else -> false
 }
 
-class MainActivity : TauriActivity(), KeyDownInterceptor {
+private fun isVolumeKey(keyCode: Int): Boolean =
+    keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN
+
+// A volume key whose DOWN is intercepted must have its UP intercepted too.
+// BOOX firmware changes the volume on the key's UP, so a page turn intercepted
+// on DOWN alone still changed the volume when the button was released.
+internal class ConsumedKeyTracker {
+    private val consumed = mutableSetOf<Int>()
+
+    fun onDownConsumed(keyCode: Int) {
+        consumed.add(keyCode)
+    }
+
+    // A DOWN that goes to the system clears any stale entry (an UP that never
+    // arrived, e.g. after a focus change), so its own UP is not swallowed.
+    fun onDownPassedThrough(keyCode: Int) {
+        consumed.remove(keyCode)
+    }
+
+    fun shouldConsumeUp(keyCode: Int): Boolean = consumed.remove(keyCode)
+}
+
+class MainActivity : TauriActivity(), KeyDownInterceptor, LaunchPlaceholderHost {
     private var wv: WebView? = null
+    private val consumedVolumeKeys = ConsumedKeyTracker()
+    private val barrelEraser = StylusBarrelEraser()
+    private val pinchRestart by lazy {
+        PinchRestart(resources.displayMetrics.density) { super.dispatchTouchEvent(it) }
+    }
     private var interceptVolumeKeysEnabled = false
     private var interceptBackKeyEnabled = false
     private var interceptPageTurnerKeysEnabled = false
@@ -50,21 +86,45 @@ class MainActivity : TauriActivity(), KeyDownInterceptor {
     // is an evaluateJavascript round-trip into the WebView.
     private val touchMoveThrottleMs = 100L
     private var lastTouchMoveTime = 0L
+    // The last throttled touchmove, sent late unless another touch event follows:
+    // a finger that stops sends no more of them, and the page has to know where
+    // it is.
+    private val lateTouchMoveHandler = Handler(Looper.getMainLooper())
     // #3297: on Android 14+ the window can gain focus before the WebView has
     // loaded/painted its first frame, leaving a blank screen. Force a single
     // repaint as soon as both the window has focus and the WebView exists —
     // whichever happens last — so the compositor draws the initial frame.
     private var hasWindowFocus = false
     private var didInitialInvalidate = false
+    private var loadingDotsView: EinkLoadingDotsView? = null
+    private var launchContentReady = false
+    private var pendingWebViewBgColor: Int? = null
+    private val launchFallbackHandler = Handler(Looper.getMainLooper())
+    private val launchFallbackRunnable = Runnable { onLaunchContentReady() }
 
     override fun onWebViewCreate(webView: WebView) {
         wv = webView
+        // E-ink: keep the WebView transparent until the page paints its own
+        // background, so the native EinkLoadingDotsView behind it stays visible
+        // through the WebView attach gap. LCD phones keep the opaque themed color.
+        webView.setBackgroundColor(
+            if (isEinkDevice() && !launchContentReady) Color.TRANSPARENT else LaunchTheme.color(this)
+        )
+        // WryActivity may call setContentView(webView) after onCreate; attach
+        // immediately and re-check after the current layout pass so the dots
+        // view stays at index 0 behind the WebView.
+        installEinkLoadingDots()
+        webView.post { installEinkLoadingDots() }
         // requestFocus() out of touch mode (after a hardware page-turn key)
         // otherwise focuses the page's first focusable node, the a11y skip link
         // at the section start, and scrolls the reader there on every wake (#6967).
         webView.settings.setNeedInitialFocus(false)
         ensureInitialPaint()
         focusWebView()
+        // #8220: a selection-handle drag never reaches dispatchTouchEvent.
+        SelectionMenuSuppressor.onHandleDrag = { dragging ->
+            webView.evaluateJavascript("window.onNativeSelectionHandleDrag?.($dragging)", null)
+        }
     }
 
     // After a cold launch (e.g. a widget tap) nothing holds focus, so the first
@@ -161,21 +221,20 @@ class MainActivity : TauriActivity(), KeyDownInterceptor {
 
         // touchmove fires continuously; throttle its dispatch to ~10/s (each one
         // is an evaluateJavascript round-trip). down/up/cancel always go through.
-        val throttledMove = action == "touchmove" &&
-            event.eventTime - lastTouchMoveTime < touchMoveThrottleMs
+        val sinceLastMove = event.eventTime - lastTouchMoveTime
+        val throttledMove = action == "touchmove" && sinceLastMove < touchMoveThrottleMs
         if (action == "touchmove" && !throttledMove) {
             lastTouchMoveTime = event.eventTime
         }
 
-        action?.takeIf { !throttledMove }?.let { eventType ->
+        action?.let { eventType ->
             val pointerIndex = event.actionIndex
             val pointerId = event.getPointerId(pointerIndex)
             val x = event.getX(pointerIndex)
             val y = event.getY(pointerIndex)
             val pressure = event.getPressure(pointerIndex)
 
-            wv?.evaluateJavascript(
-                """
+            val script = """
                 try {
                     if (window.onNativeTouch) {
                         window.onNativeTouch({
@@ -191,15 +250,37 @@ class MainActivity : TauriActivity(), KeyDownInterceptor {
                 } catch (err) {
                     console.error('Native touch error:', err);
                 }
-                """.trimIndent(),
-                null
-            )
+                """.trimIndent()
+            lateTouchMoveHandler.removeCallbacksAndMessages(null)
+            if (throttledMove) {
+                val sendLate = Runnable {
+                    lastTouchMoveTime = SystemClock.uptimeMillis()
+                    wv?.evaluateJavascript(script, null)
+                }
+                lateTouchMoveHandler.postDelayed(sendLate, touchMoveThrottleMs - sinceLastMove)
+            } else {
+                wv?.evaluateJavascript(script, null)
+            }
         }
 
-        return super.dispatchTouchEvent(event)
+        val startsPinch = pinchRestart.startsPinch(event)
+        val converted = barrelEraser.convert(event)
+        return try {
+            super.dispatchTouchEvent(converted ?: event)
+        } finally {
+            converted?.recycle()
+            if (startsPinch) {
+                wv?.evaluateJavascript("window.onNativePinch?.()") {
+                    pinchRestart.restart(it == "true")
+                }
+            }
+        }
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.action == KeyEvent.ACTION_UP && consumedVolumeKeys.shouldConsumeUp(event.keyCode)) {
+            return true
+        }
         if (event.action == KeyEvent.ACTION_DOWN) {
             val keyCode = event.keyCode
 
@@ -217,6 +298,7 @@ class MainActivity : TauriActivity(), KeyDownInterceptor {
             // DOM identity and complete modifier chord are preserved.
             if (keyLearnModeEnabled && shouldCaptureNativeLearnKey(keyCode)) {
                 forwardKeyToWebView(keyNameFor(keyCode), keyCode)
+                if (isVolumeKey(keyCode)) consumedVolumeKeys.onDownConsumed(keyCode)
                 return true
             }
 
@@ -237,9 +319,11 @@ class MainActivity : TauriActivity(), KeyDownInterceptor {
 
                 if (shouldIntercept) {
                     forwardKeyToWebView(keyName, keyCode)
+                    if (isVolumeKey(keyCode)) consumedVolumeKeys.onDownConsumed(keyCode)
                     return true
                 }
             }
+            consumedVolumeKeys.onDownPassedThrough(keyCode)
         }
         return super.dispatchKeyEvent(event)
     }
@@ -287,19 +371,140 @@ class MainActivity : TauriActivity(), KeyDownInterceptor {
         init {
             System.loadLibrary("readestlib")
         }
+        private const val LAUNCH_FALLBACK_TIMEOUT_MS = 15_000L
+        private var cachedIsEink: Boolean? = null
+    }
 
-        // Implemented in src-tauri/src/android/eink.rs.
-        @JvmStatic external fun isEinkDevice(): Boolean
+    // E-ink gate for the transparent WebView: the device-class detection
+    // mirrors Rust's android::is_eink_device (src-tauri/src/eink_identity.rs)
+    // through the EinkIdentity.kt port in this package, so the startup layer
+    // and the host Rust side agree on the device class.
+    private fun isEinkDevice(): Boolean {
+        cachedIsEink?.let { return it }
+        val manufacturer = (readSystemProperty("ro.product.manufacturer") ?: Build.MANUFACTURER)
+            .lowercase()
+        val brand = (readSystemProperty("ro.product.brand") ?: Build.BRAND).lowercase()
+        val model = (readSystemProperty("ro.product.model") ?: Build.MODEL).lowercase()
+        val device = (readSystemProperty("ro.product.device") ?: Build.DEVICE).lowercase()
+        val isEink = isEinkIdentity(manufacturer, brand, model, device) ||
+            readSystemProperty("ro.eink.support")?.let { it == "1" || it.lowercase() == "true" } == true ||
+            readSystemProperty("ro.onyx.devicename") != null
+        cachedIsEink = isEink
+        return isEink
+    }
+
+    private fun readSystemProperty(prop: String): String? = try {
+        val get = Class
+            .forName("android.os.SystemProperties")
+            .getMethod("get", String::class.java)
+        (get.invoke(null, prop) as? String)?.takeIf { it.isNotEmpty() }
+    } catch (e: Exception) {
+        null
+    }
+
+    // The launcher entries live on activity aliases so e-ink hardware uses the
+    // monochrome icon while other devices keep the color application icon. The
+    // enabled state persists, so only the first exit on a device writes it. Call it
+    // when the user backs out of Readest, not while it is open: Android closes the
+    // task of an alias that is disabled, and the launcher starts Readest through one.
+    private fun syncEinkLauncherAlias() {
+        val pkg = packageName
+        // Fork: the aliases carry the code package, which differs from the fork's app id.
+        val namespace = MainActivity::class.java.name.substringBeforeLast('.')
+        val defaultAlias = ComponentName(pkg, "$namespace.LauncherDefault")
+        val einkAlias = ComponentName(pkg, "$namespace.LauncherEink")
+        val wantEink = isEinkDevice()
+        try {
+            val pm = packageManager
+            val defaultState = pm.getComponentEnabledSetting(defaultAlias)
+            val einkState = pm.getComponentEnabledSetting(einkAlias)
+            val switchingToEink = wantEink &&
+                (einkState != PackageManager.COMPONENT_ENABLED_STATE_ENABLED ||
+                    defaultState != PackageManager.COMPONENT_ENABLED_STATE_DISABLED)
+            val restoringDefault = !wantEink &&
+                (defaultState == PackageManager.COMPONENT_ENABLED_STATE_DISABLED ||
+                    einkState == PackageManager.COMPONENT_ENABLED_STATE_ENABLED)
+            if (!switchingToEink && !restoringDefault) return
+            val enableAlias = if (wantEink) einkAlias else defaultAlias
+            val disableAlias = if (wantEink) defaultAlias else einkAlias
+            pm.setComponentEnabledSetting(
+                enableAlias,
+                PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
+                PackageManager.DONT_KILL_APP
+            )
+            pm.setComponentEnabledSetting(
+                disableAlias,
+                PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+                PackageManager.DONT_KILL_APP
+            )
+            Log.i(
+                "MainActivity",
+                "Switched launcher alias to ${enableAlias.shortClassName} " +
+                    "(default=$defaultState, eink=$einkState)"
+            )
+        } catch (e: Exception) {
+            Log.w("MainActivity", "Failed to sync launcher alias", e)
+        }
+    }
+
+    override fun setLaunchBackgroundColor(color: Int) {
+        runOnUiThread {
+            if (isEinkDevice() && !launchContentReady) {
+                pendingWebViewBgColor = color
+            } else {
+                wv?.setBackgroundColor(color)
+            }
+        }
+    }
+
+    override fun onLaunchContentReady() {
+        runOnUiThread {
+            if (launchContentReady) return@runOnUiThread
+            launchContentReady = true
+            launchFallbackHandler.removeCallbacks(launchFallbackRunnable)
+            if (!isEinkDevice()) return@runOnUiThread
+            loadingDotsView?.stop()
+            wv?.setBackgroundColor(pendingWebViewBgColor ?: LaunchTheme.color(this))
+            pendingWebViewBgColor = null
+            loadingDotsView?.visibility = View.GONE
+        }
+    }
+
+    private fun installEinkLoadingDots() {
+        if (!isEinkDevice()) return
+        val content = findViewById<FrameLayout>(android.R.id.content) ?: return
+        val existing = loadingDotsView
+        if (existing != null) {
+            if (existing.parent !== content) {
+                (existing.parent as? ViewGroup)?.removeView(existing)
+                val sizePx = (120f * resources.displayMetrics.density).toInt()
+                content.addView(existing, 0, FrameLayout.LayoutParams(sizePx, sizePx, Gravity.CENTER))
+            }
+            if (!launchContentReady) {
+                existing.start()
+            }
+            return
+        }
+        val sizePx = (120f * resources.displayMetrics.density).toInt()
+        val dots = EinkLoadingDotsView(context = this, bgColor = LaunchTheme.color(this))
+        content.addView(dots, 0, FrameLayout.LayoutParams(sizePx, sizePx, Gravity.CENTER))
+        dots.start()
+        loadingDotsView = dots
+        launchFallbackHandler.postDelayed(launchFallbackRunnable, LAUNCH_FALLBACK_TIMEOUT_MS)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        // The manifest theme's dark window background shows until the WebView exists;
-        // on e-ink that dark-to-white flip is a full-panel flash (#7346).
-        if (isEinkDevice()) setTheme(R.style.Theme_readest_Eink)
+        LaunchTheme.applyTo(this)
+        if (isEinkDevice()) {
+            // Replace the static 120 dp book windowBackground with a plain themed
+            // backdrop on e-ink so the animated EinkLoadingDotsView behind the
+            // transparent WebView sits on a clean surface without a ghosted book.
+            window.setBackgroundDrawable(ColorDrawable(LaunchTheme.color(this)))
+        }
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
-
-        handleIncomingIntent(intent)
+        installEinkLoadingDots()
+        NativeBridgePlugin.replaceDestroyed(this, recreated = savedInstanceState != null)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
             setTaskDescription(
@@ -323,6 +528,7 @@ class MainActivity : TauriActivity(), KeyDownInterceptor {
                             null
                         )
                     } else {
+                        syncEinkLauncherAlias()
                         finish()
                     }
                 }
@@ -339,6 +545,7 @@ class MainActivity : TauriActivity(), KeyDownInterceptor {
                             null
                         )
                     } else {
+                        syncEinkLauncherAlias()
                         isEnabled = false
                         onBackPressedDispatcher.onBackPressed()
                     }
@@ -362,86 +569,24 @@ class MainActivity : TauriActivity(), KeyDownInterceptor {
     override fun onResume() {
         super.onResume()
         penEngines.forEach { it.register() }
+        installEinkLoadingDots()
     }
 
     override fun onPause() {
+        loadingDotsView?.stop()
         penEngines.forEach { it.unregister() }
         super.onPause()
     }
 
+    override fun onDestroy() {
+        launchFallbackHandler.removeCallbacks(launchFallbackRunnable)
+        super.onDestroy()
+    }
+
     override fun onNewIntent(intent: Intent) {
+        // A file opened right after the app was started can arrive before the
+        // plugins are there. They read the activity's intent when they load.
+        setIntent(intent)
         super.onNewIntent(intent)
-        intent?.let { handleIncomingIntent(it) }
-    }
-
-    private fun handleIncomingIntent(intent: Intent) {
-        when (intent.action) {
-            Intent.ACTION_SEND -> {
-                if (intent.type != null) {
-                    // Browsers share article URLs as ACTION_SEND with
-                    // type "text/plain" and the URL in EXTRA_TEXT. File
-                    // shares (epub, pdf, etc.) put a content:// URI in
-                    // EXTRA_STREAM. Try text first; on a miss fall back
-                    // to the file path so the existing behaviour is
-                    // preserved.
-                    if (!handleSharedText(intent)) {
-                        handleSingleFile(intent)
-                    }
-                }
-            }
-            Intent.ACTION_SEND_MULTIPLE -> {
-                if (intent.type != null) {
-                    handleMultipleFiles(intent)
-                }
-            }
-        }
-    }
-
-    /**
-     * Read the first http(s) URL out of `EXTRA_TEXT` and emit it on the
-     * existing `shared-intent` event so the JS layer can clip it through
-     * the same path that handles file shares.
-     *
-     * Returns true when a URL was found and dispatched; false when there
-     * was no usable URL so the caller can try the file-share path.
-     */
-    private fun handleSharedText(intent: Intent): Boolean {
-        val text = intent.getStringExtra(Intent.EXTRA_TEXT)?.trim() ?: return false
-        // Browsers usually share just the URL, but some prepend a page
-        // title or a tracker preamble. Pick the first http(s) token.
-        val url = text.split(Regex("\\s+"))
-            .firstOrNull { it.startsWith("http://") || it.startsWith("https://") }
-            ?: return false
-        val payload = JSObject().apply {
-            val urls = JSArray()
-            urls.put(url)
-            put("urls", urls)
-        }
-        NativeBridgePlugin.getInstance()?.triggerEvent("shared-intent", payload)
-        return true
-    }
-
-    private fun handleSingleFile(intent: Intent) {
-        val uri = intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
-        uri?.let { fileUri ->
-            val payload = JSObject().apply {
-                var urls = JSArray()
-                urls.put(fileUri.toString())
-                put("urls", urls)
-            }
-            NativeBridgePlugin.getInstance()?.triggerEvent("shared-intent", payload)
-        }
-    }
-
-    private fun handleMultipleFiles(intent: Intent) {
-        val uris = intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)
-        uris?.let { fileUris ->
-            val payload = JSObject().apply {
-                var urls = JSArray()
-                fileUris.forEach { urls.put(it.toString()) }
-                put("urls", urls)
-            }
-            NativeBridgePlugin.getInstance()?.triggerEvent("shared-intent", payload)
-        }
     }
 }

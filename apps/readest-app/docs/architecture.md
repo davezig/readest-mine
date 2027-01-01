@@ -135,13 +135,17 @@ plus the platform-specific `*AppService.ts` (`webAppService`, `nativeAppService`
 `nodeAppService`) — see section 4.
 
 `middleware.ts` does two things and only two things: CORS for `/api/*`, and
-`Cross-Origin-Opener-Policy: same-origin` + `Cross-Origin-Embedder-Policy:
-require-corp` on every document. The COOP/COEP pair is required so that the
-browser exposes `SharedArrayBuffer`, which the Turso WASM thread pool needs in
-order to run the in-browser replica database; without those headers
-`initThreadPool` hangs. `next.config.mjs` also applies COEP to `/_next/static/*`
+`Cross-Origin-Opener-Policy: same-origin` + `Cross-Origin-Embedder-Policy` on
+every document: `credentialless` for Chromium 96 and later, so pictures linked
+from other sites load, and `require-corp` for browsers that don't know that
+value. The service worker leaves such pictures to the browser. The COOP/COEP
+pair is required so that the browser exposes `SharedArrayBuffer`, which the
+Turso WASM thread pool needs in order to run the in-browser replica database;
+without those headers `initThreadPool` hangs. `next.config.mjs` also applies COEP to `/_next/static/*`
 so bundled module workers inherit the isolation required by the database-backed
-dictionary plugin runtime.
+dictionary plugin runtime. On
+Cloudflare, static files are served without Next, so `public/_headers` sets the
+same headers there.
 
 `/runtime-config.js` is a server route that emits
 `window.__READEST_RUNTIME_CONFIG = {...}` as a JavaScript file. It is loaded as
@@ -278,7 +282,7 @@ flowchart LR
 
     Native -- "@tauri-apps/api invoke()" --> Rust["src-tauri Rust commands"]
     Native --> Plugins["Tauri plugins<br/>(fs, dialog, http, oauth, native-bridge, native-tts, turso)"]
-    Web --> Browser["browser APIs (File, IndexedDB, fetch)"]
+    Web --> Browser["browser APIs (File, IndexedDB, OPFS, fetch)"]
     Web --> RemoteAPI["fetch() to /api/*"]
     Node --> Fs["node:fs, node:path"]
 ```
@@ -421,10 +425,11 @@ metadata):
 
 `src/services/ai` provides the chat and embedding abstraction with provider
 adapters, prompt assembly, chunking, retry, and a local AI store. UI lives in
-`components/assistant` and the reader-side `app/reader/components/AIChat*`. The
-HTTP entrypoints are `src/app/api/ai/chat` (streaming) and
-`src/app/api/ai/embed`. The reader can do book-scoped RAG by embedding chapters
-locally and querying the embeddings store.
+`components/assistant` and the reader-side `app/reader/components/AIChat*`.
+Providers that take the reader's own key (AI Gateway, OpenRouter, Ollama) are
+called from the device; no server route carries that key. The reader can do
+book-scoped RAG by embedding chapters locally and querying the embeddings
+store.
 
 ### 6.4 Translation
 
@@ -447,6 +452,17 @@ Four Read Aloud backends behind one interface (`src/services/tts`):
   segmentation with the SMIL par list; paired audiobooks use chapter mappings
   from `src/services/audiobook` and disable text highlighting when no phrase
   timing is available. See [read-along-narration.md](read-along-narration.md).
+
+Synthesized voices other than the system's share `BufferedTTSClient`, one
+`SpeechProvider` per engine (`tts/providers`). `NeuTTSProvider` is the one that
+runs on the device itself, in the desktop and phone apps:
+`src-tauri/src/neutts.rs` downloads the model and Neuphonic's prebuilt engine
+from the CDN (`scripts/build-neutts-packages.sh` packages them) and loads the
+engine at run time, only when its hash is the pinned one. On phones the engine
+can't be downloaded: `scripts/fetch-neutts-android.sh` and
+`scripts/fetch-neutts-ios.sh` check the hash of its package and put it into a
+build, and the app loads it from there without another check. A build without it,
+as for F-Droid, does not offer the voices.
 
 `TTSCapabilities` (`wordBoundaries`, `mediaClock`, `gapControl`,
 `liveRateChange`, `continuousTimeline`, `textHighlight`) is how the controller

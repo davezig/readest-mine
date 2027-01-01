@@ -2,9 +2,12 @@ import { DOUBLE_CLICK_INTERVAL_THRESHOLD_MS, LONG_HOLD_THRESHOLD } from '@/servi
 import { eventDispatcher } from '@/utils/event';
 import type { ImageViewerGesture, ViewSettings } from '@/types/book';
 import { findGlossWord } from '@/app/reader/utils/wordlensRuby';
+import { xrayNameAt } from '@/app/reader/utils/xrayNames';
 import { TURN_GESTURE_LEFT_INSET_ATTRIBUTE } from './brightnessGesture';
-import { hasReaderModal } from './readerOverlay';
-import { hasScrollRoomY } from './wheelGesture';
+import { closePanel, openPanel } from './comicPanels';
+import { panelRenderers } from './pageOverflow';
+import { getReadingSurfaceModal, hasReaderModal } from './readerOverlay';
+import { getEventTime, hasScrollRoomY } from './wheelGesture';
 import { toParentViewportPoint } from './annotatorUtil';
 import { isTextAtPoint } from './crossDocSelection';
 import {
@@ -261,15 +264,18 @@ export const handleClickCapture = (bookKey: string, event: MouseEvent, isFixedLa
 
 // The event's position in main-window viewport coordinates: iframe client
 // coordinates offset by the frame's on-screen rect. The rect already includes
-// any zoom transform on the frame's ancestors, so client sizes are rescaled.
-const getWindowPoint = (event: MouseEvent) => {
-  const win = event.view;
+// any zoom transform on the frame's ancestors, so the window's size is
+// rescaled. (The root measures only one page in quirks mode, #8982.)
+const getWindowPoint = (
+  event: { clientX: number; clientY: number },
+  win: Window | null | undefined,
+) => {
   const frame = win?.frameElement;
   if (!win || !frame) return { windowX: event.clientX, windowY: event.clientY };
   const rect = frame.getBoundingClientRect();
-  const { clientWidth, clientHeight } = win.document.documentElement;
-  const scaleX = clientWidth ? rect.width / clientWidth : 1;
-  const scaleY = clientHeight ? rect.height / clientHeight : 1;
+  const { innerWidth, innerHeight } = win;
+  const scaleX = innerWidth ? rect.width / innerWidth : 1;
+  const scaleY = innerHeight ? rect.height / innerHeight : 1;
   return {
     windowX: rect.left + event.clientX * scaleX,
     windowY: rect.top + event.clientY * scaleY,
@@ -305,7 +311,27 @@ export const handleKeydown = (bookKey: string, event: KeyboardEvent) => {
   // A modal dialog owns the keys, even when focus slipped into the book: they
   // must not turn the page behind it (#7732). A popup over the book (the
   // instant dictionary) is not modal: Escape typed in the book closes it.
-  if (hasReaderModal()) return;
+  if (hasReaderModal()) {
+    // This book's Paragraph Mode handles the key as if typed on it, so Up/Down
+    // still step its paragraphs, and takes focus back (#8263).
+    const surface = getReadingSurfaceModal(bookKey);
+    if (!surface) return;
+    surface.focus({ preventScroll: true });
+    const { key, code, ctrlKey, shiftKey, altKey, metaKey, repeat } = event;
+    const forwarded = new KeyboardEvent('keydown', {
+      key,
+      code,
+      ctrlKey,
+      shiftKey,
+      altKey,
+      metaKey,
+      repeat,
+      bubbles: true,
+      cancelable: true,
+    });
+    if (!surface.dispatchEvent(forwarded)) event.preventDefault();
+    return;
+  }
   const target = event.target as HTMLElement | null;
   const interactiveTarget =
     !!target?.isContentEditable ||
@@ -416,7 +442,7 @@ export const handleMousedown = (bookKey: string, event: MouseEvent) => {
       offsetX: event.offsetX,
       offsetY: event.offsetY,
       // Anchor point for the autoscroll indicator, which renders in the parent.
-      ...(event.button === 1 ? getWindowPoint(event) : null),
+      ...(event.button === 1 ? getWindowPoint(event, event.view) : null),
       ...getKeyStatus(event),
     },
     '*',
@@ -483,7 +509,7 @@ const isFixedLayoutScrollingY = (event: WheelEvent) => {
   const doc = event.currentTarget as Document | null;
   const root = doc?.defaultView?.frameElement?.getRootNode();
   const host = root && 'host' in root ? (root.host as HTMLElement) : null;
-  if (host?.localName !== 'foliate-fxl') return false;
+  if (host?.localName !== 'foliate-fxl' || panelRenderers.has(host)) return false;
   const last = lastWheelScrollTop.get(host);
   lastWheelScrollTop.set(host, host.scrollTop);
   const moved =
@@ -499,6 +525,7 @@ export const handleWheel = (bookKey: string, event: WheelEvent) => {
       type: 'iframe-wheel',
       bookKey,
       nativeScrollY: isFixedLayoutScrollingY(event),
+      eventTime: getEventTime(event),
       deltaMode: event.deltaMode,
       deltaX: event.deltaX,
       deltaY: event.deltaY,
@@ -509,10 +536,17 @@ export const handleWheel = (bookKey: string, event: WheelEvent) => {
       clientY: event.clientY,
       offsetX: event.offsetX,
       offsetY: event.offsetY,
+      ...(event.ctrlKey ? getWindowPoint(event, event.view) : null),
       ...getKeyStatus(event),
     },
     '*',
   );
+};
+
+// Ctrl+wheel and trackpad pinches zoom a fixed-layout book, so the browser must
+// not zoom or scroll as well.
+export const preventBrowserZoom = (event: WheelEvent) => {
+  if (event.ctrlKey) event.preventDefault();
 };
 
 // A tappable media element under the pointer, resolved to the payload the image
@@ -664,6 +698,7 @@ export const handleClick = (
     // page-turn / toolbar gesture.
     const comicPage = isComicBook ? detectMediaTarget(event.target as HTMLElement | null) : null;
     if (comicPage?.elementType === 'image') {
+      if (closePanel((event.target as Node).ownerDocument!)) return;
       window.postMessage({ type: 'iframe-open-media', bookKey, ...comicPage }, '*');
       return;
     }
@@ -691,6 +726,9 @@ export const handleClick = (
   }
 
   lastClickTime = now;
+  // Where the reader tapped: a page still turning can move the frame by a page
+  // before this click is posted, and the tap would land on the other side.
+  const { windowX: tappedX } = getWindowPoint(event, event.view);
 
   const postSingleClick = () => {
     // Native captured-turn recognition is delivered through postMessage and
@@ -775,6 +813,14 @@ export const handleClick = (
       return;
     }
 
+    // X-Ray: a tap on a name it underlines opens what it knows (#8015).
+    const xrayName = element && xrayNameAt(element.ownerDocument, event.clientX, event.clientY);
+    if (xrayName) {
+      const { clientX: x, clientY: y } = event;
+      eventDispatcher.dispatch('xray-name', { bookKey, range: xrayName, x, y });
+      return;
+    }
+
     // In reflowable books a single tap on an image/table opens the image gallery
     // / table zoom (#4584) — it is the only gesture that does, since long-press
     // fired mid-scroll and was removed (#5069). Media filling the page, and any
@@ -785,7 +831,7 @@ export const handleClick = (
       return;
     }
 
-    if (dismissedSelection) return;
+    if (dismissedSelection || (isComicBook && openPanel(event))) return;
     window.postMessage(
       {
         type: 'iframe-single-click',
@@ -796,7 +842,8 @@ export const handleClick = (
         clientY: event.clientY,
         offsetX: event.offsetX,
         offsetY: event.offsetY,
-        ...getWindowPoint(event),
+        tappedX,
+        ...getWindowPoint(event, event.view),
         ...getKeyStatus(event),
         ...(pageMedia && { media: pageMedia }),
       },
@@ -805,9 +852,9 @@ export const handleClick = (
   };
   if (!doubleClickDisabled.current) {
     setTimeout(() => {
-      if (Date.now() - lastClickTime >= DOUBLE_CLICK_INTERVAL_THRESHOLD_MS) {
-        postSingleClick();
-      }
+      // No click came since this one. Timed from now instead, a timer the
+      // thread ran late (#8018) reads a double-click as a single one.
+      if (lastClickTime === now) postSingleClick();
     }, DOUBLE_CLICK_INTERVAL_THRESHOLD_MS);
   } else {
     // Mouse clicks remain synchronous. A touch-synthesized click waits one
@@ -827,10 +874,12 @@ const handleTouchEv = (bookKey: string, event: TouchEvent, type: string) => {
       const touch = touchList[i];
       if (touch) {
         touches.push({
+          identifier: touch.identifier,
           clientX: touch.clientX,
           clientY: touch.clientY,
           screenX: touch.screenX,
           screenY: touch.screenY,
+          ...(touchList.length > 1 ? getWindowPoint(touch, event.view) : null),
         });
       }
     }
@@ -927,7 +976,7 @@ const handleTouchEv = (bookKey: string, event: TouchEvent, type: string) => {
     {
       type: type,
       bookKey,
-      timeStamp: Date.now(),
+      timeStamp: performance.now(),
       targetTouches,
       changedTouches,
       ...getKeyStatus(event),
@@ -962,6 +1011,10 @@ export const handleTouchStart = (bookKey: string, event: TouchEvent) => {
 };
 
 export const handleTouchMove = (bookKey: string, event: TouchEvent) => {
+  // With one finger left of a pinch, the browser would start a scroll of its own,
+  // and hold back the finger's moves for a moment as it does.
+  const root = event.view?.frameElement?.getRootNode() as ShadowRoot | undefined;
+  if (event.cancelable && root?.host?.hasAttribute('pinching')) event.preventDefault();
   handleTouchEv(bookKey, event, 'iframe-touchmove');
 };
 
