@@ -1,0 +1,109 @@
+# Fork debug APK: builds a debug arm64 APK of the pushed commit, so it can be tried
+# and inspected over USB (chrome://inspect). It installs alongside the release because
+# its package name is replaced with com.davezig.readestinspect, applied only inside this workflow.
+# The main app's Android project is not changed. No signing secrets and no release.
+name: Fork debug APK
+
+on:
+  workflow_dispatch:
+  # GitHub only offers manual runs for workflows that exist on the default branch.
+  # To start a build elsewhere, change .github/debug-apk-trigger.txt.
+  push:
+    branches: [claude/eager-sagan-kymuvo]
+    paths: ['.github/workflows/fork-debug-apk.yml', '.github/debug-apk-trigger.txt']
+
+permissions: read-all
+
+concurrency:
+  group: fork-debug-apk
+  cancel-in-progress: false
+
+jobs:
+  build-android-debug:
+    runs-on: ubuntu-latest
+    timeout-minutes: 110
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: initialize git submodules
+        run: git submodule update --init --recursive
+      - name: setup pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - name: setup node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v6
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: setup Java
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: 'zulu'
+          java-version: '17'
+      - name: setup Android SDK
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4
+        with:
+          packages: 'platform-tools'
+      - name: install NDK
+        run: sdkmanager "ndk;28.2.13676358"
+      - name: install dependencies
+        run: pnpm install --frozen-lockfile --prefer-offline
+      - name: copy pdfjs-dist and simplecc-dist to public directory
+        run: pnpm --filter @readest/readest-app setup-vendors
+      - name: install Rust stable
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+        with:
+          key: android-arm64-debug-cargo
+      - name: create .env.local file for Next.js
+        run: |
+          {
+            echo "NEXT_PUBLIC_SUPABASE_URL=${{ secrets.NEXT_PUBLIC_SUPABASE_URL }}"
+            echo "NEXT_PUBLIC_SUPABASE_ANON_KEY=${{ secrets.NEXT_PUBLIC_SUPABASE_ANON_KEY }}"
+            echo "NEXT_PUBLIC_APP_PLATFORM=tauri"
+          } > apps/readest-app/.env.local
+      - name: build the debug arm64 apk
+        working-directory: apps/readest-app
+        env:
+          NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/28.2.13676358
+        run: |
+          # Same init sequence as fork-release.yml: the committed gen/android is what builds.
+          rm -rf src-tauri/gen/android
+          pnpm tauri android init
+          pnpm tauri icon ../../data/icons/readest-book.png
+          git checkout .
+
+          # Give the debug build its own package and launcher name, so it installs
+          # next to the release. The package is replaced outright, not suffixed: a
+          # suffix did not change the package in the first run. Each edit must match
+          # exactly once, or the build stops.
+          gradle=src-tauri/gen/android/app/build.gradle.kts
+          perl -0pi -e 's/applicationId = "com\.davezig\.readest"/applicationId = "com.davezig.readestinspect"/' "$gradle"
+          perl -0pi -e 's/(getByName\("debug"\) \{\n)/$1            resValue("string", "app_name", "Readest Inspect")\n/' "$gradle"
+          grep -q 'applicationId = "com.davezig.readestinspect"' "$gradle" || { echo "package not replaced" >&2; exit 1; }
+          grep -q 'resValue("string", "app_name", "Readest Inspect")' "$gradle" || { echo "label not set" >&2; exit 1; }
+
+          pnpm tauri android build --debug -t aarch64
+
+          apk=$(find src-tauri/gen/android/app/build/outputs/apk -name '*-debug.apk' | head -n 1)
+          test -n "$apk"
+
+          # Read the package name from the built APK and refuse to upload anything
+          # that still carries the release's package name.
+          aapt2=$(find "$ANDROID_HOME/build-tools" -name aapt2 | sort | tail -n 1)
+          test -n "$aapt2" || { echo "aapt2 not found" >&2; exit 1; }
+          pkg=$("$aapt2" dump badging "$apk" | sed -n "s/^package: name='\([^']*\)'.*/\1/p")
+          echo "built package: $pkg"
+          if [ "$pkg" != "com.davezig.readestinspect" ]; then
+            echo "unexpected package $pkg, expected com.davezig.readestinspect" >&2
+            exit 1
+          fi
+
+          mkdir -p "$RUNNER_TEMP/out"
+          cp "$apk" "$RUNNER_TEMP/out/Readest_Inspect_${GITHUB_SHA::7}_debug_arm64.apk"
+      - name: upload debug apk
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: apk-debug
+          path: ${{ runner.temp }}/out/*.apk
+          if-no-files-found: error
