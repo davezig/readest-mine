@@ -96,6 +96,14 @@ const TransferItemRow: React.FC<{
 }> = ({ transfer, onCancel, onRetry, iconSize }) => {
   const _ = useTranslation();
 
+  // File rows only carry a path, so name the book whose folder the file is in.
+  const [, bookHash, fileName] =
+    (transfer.kind === 'file' && transfer.filePath?.match(/\/Readest\/books\/([^/]+)(\/.+)?$/)) ||
+    [];
+  const fileBookTitle = useLibraryStore((state) =>
+    bookHash ? state.getBookByHash(bookHash)?.title : undefined,
+  );
+
   const completedLabel = {
     upload: _('Uploaded'),
     download: _('Downloaded'),
@@ -108,9 +116,10 @@ const TransferItemRow: React.FC<{
 
       <div className='min-w-0 flex-1'>
         <div className='truncate font-medium' title={transfer.filePath}>
-          {transfer.bookTitle}
+          {fileBookTitle || bookHash || transfer.bookTitle}
         </div>
         <div className='text-base-content/60 text-xs'>
+          {fileName && `${fileName.slice(1)} · `}
           {(transfer.provider || transfer.kind === 'replica' || transfer.type !== 'download') && (
             <>
               {cloudProviderDisplayName(transfer.provider ?? 'readest')}

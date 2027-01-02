@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 
 import type { Book } from '@/types/book';
 import type { SystemSettings } from '@/types/settings';
@@ -58,6 +58,36 @@ describe('generic provider transfer history', () => {
     expect(screen.queryByText('Retry All')).toBeNull();
     fireEvent.click(screen.getByText('Clear Failed'));
     expect(screen.queryByText('library.json')).toBeNull();
+  });
+});
+
+describe('file transfer names', () => {
+  const addRow = (path: string) => {
+    withSettings();
+    useTransferStore.getState().addFileTransfer('webdav', path, 'upload');
+    render(<TransferQueuePanel />);
+  };
+
+  it('names the book a file belongs to, with the file name underneath', () => {
+    useLibraryStore.getState().setLibrary([localOnlyBook]);
+    addRow('/Readest/books/book-1/config.json');
+    expect(screen.getByText('Title')).not.toBeNull();
+    expect(screen.getByText(/config\.json/)).not.toBeNull();
+    expect(screen.getByTitle('/Readest/books/book-1/config.json')).not.toBeNull();
+  });
+
+  it('falls back to the book hash when the book is not in the library', () => {
+    useLibraryStore.getState().setLibrary([]);
+    addRow('/Readest/books/unknown-hash/config.json');
+    expect(screen.getByText('unknown-hash')).not.toBeNull();
+    expect(screen.getByText(/config\.json/)).not.toBeNull();
+  });
+
+  it('fills in the title once the library loads', () => {
+    useLibraryStore.getState().setLibrary([]);
+    addRow('/Readest/books/book-1/cover.png');
+    act(() => useLibraryStore.getState().setLibrary([localOnlyBook]));
+    expect(screen.getByText('Title')).not.toBeNull();
   });
 });
 
